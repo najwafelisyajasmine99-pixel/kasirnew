@@ -24,6 +24,9 @@ interface KasirDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertUsers(users: List<UserEntity>)
 
+    @Query("SELECT * FROM users WHERE id = :id LIMIT 1")
+    suspend fun getUserById(id: String): UserEntity?
+
     @Query("SELECT * FROM users WHERE pendingSync = 1")
     fun observePendingSyncUsers(): Flow<List<UserEntity>>
 
@@ -630,4 +633,64 @@ interface KasirDao {
         markAllSalesReturnsPendingSync()
         markAllCustomItemHistoryPendingSync()
     }
+
+    // Cashier Devices (1 Email = 1 Device Phone)
+    @Query("SELECT * FROM cashier_devices ORDER BY lastSeen DESC")
+    fun observeCashierDevices(): Flow<List<CashierDeviceEntity>>
+
+    @Query("SELECT * FROM cashier_devices ORDER BY lastSeen DESC")
+    suspend fun getCashierDevicesOnce(): List<CashierDeviceEntity>
+
+    @Query("SELECT * FROM cashier_devices WHERE devicePhone = :phone LIMIT 1")
+    suspend fun getCashierDeviceByPhone(phone: String): CashierDeviceEntity?
+
+    @Query("SELECT * FROM cashier_devices WHERE LOWER(boundEmail) = LOWER(:email) AND boundEmail != '' LIMIT 1")
+    suspend fun getCashierDeviceByEmail(email: String): CashierDeviceEntity?
+
+    @Upsert
+    suspend fun upsertCashierDevice(device: CashierDeviceEntity)
+
+    @Upsert
+    suspend fun insertCashierDevices(devices: List<CashierDeviceEntity>)
+
+    @Query("DELETE FROM cashier_devices")
+    suspend fun clearCashierDevices()
+
+    @Transaction
+    suspend fun replaceAllCashierDevices(devices: List<CashierDeviceEntity>) {
+        clearCashierDevices()
+        if (devices.isNotEmpty()) insertCashierDevices(devices)
+    }
+
+    // Device Transfer Requests
+    @Query("SELECT * FROM device_transfer_requests ORDER BY createdAtMs DESC")
+    fun observeDeviceTransferRequests(): Flow<List<DeviceTransferRequestEntity>>
+
+    @Query("SELECT * FROM device_transfer_requests ORDER BY createdAtMs DESC")
+    suspend fun getDeviceTransferRequestsOnce(): List<DeviceTransferRequestEntity>
+
+    @Upsert
+    suspend fun upsertDeviceTransferRequest(request: DeviceTransferRequestEntity)
+
+    @Upsert
+    suspend fun insertDeviceTransferRequests(requests: List<DeviceTransferRequestEntity>)
+
+    @Query("DELETE FROM device_transfer_requests")
+    suspend fun clearDeviceTransferRequests()
+
+    // Device Binding Audit Logs
+    @Query("SELECT * FROM cashier_device_audit_logs ORDER BY createdAtMs DESC LIMIT 200")
+    fun observeDeviceAuditLogs(): Flow<List<CashierDeviceAuditLogEntity>>
+
+    @Query("SELECT * FROM cashier_device_audit_logs ORDER BY createdAtMs DESC LIMIT 200")
+    suspend fun getDeviceAuditLogsOnce(): List<CashierDeviceAuditLogEntity>
+
+    @Upsert
+    suspend fun insertDeviceAuditLog(log: CashierDeviceAuditLogEntity)
+
+    @Upsert
+    suspend fun insertDeviceAuditLogs(logs: List<CashierDeviceAuditLogEntity>)
+
+    @Query("DELETE FROM cashier_device_audit_logs")
+    suspend fun clearDeviceAuditLogs()
 }

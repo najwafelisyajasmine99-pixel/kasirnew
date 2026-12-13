@@ -12,6 +12,7 @@ import com.example.data.local.SessionPreferences
 import com.example.data.local.StoreProfileBackup
 import com.example.data.remote.AiGeneratedProductDraft
 import com.example.data.remote.AiProductGenerator
+import com.example.data.remote.AuthApiResult
 import com.example.data.remote.CoinRealtimeClient
 import com.example.data.remote.CoinServerClient
 import com.example.data.remote.KasirRepository
@@ -23,6 +24,7 @@ import com.example.domain.model.ActivityLog
 import com.example.domain.model.AppHeaderNotification
 import com.example.domain.model.CartItem
 import com.example.domain.model.CashFlowRecord
+import com.example.domain.model.CashierDeviceRecord
 import com.example.domain.model.CoinCacheCodec
 import com.example.domain.model.CoinErrorType
 import com.example.domain.model.CoinRuleHelper
@@ -30,15 +32,21 @@ import com.example.domain.model.CoinServerException
 import com.example.domain.model.CoinStatusSnapshot
 import com.example.domain.model.CoinTopupSuccessNotice
 import com.example.domain.model.CoinUiState
-import com.example.domain.model.NotificationSeverity
-import com.example.domain.model.OfflineCoinFailureRecord
 import com.example.domain.model.CustomItemHistory
 import com.example.domain.model.Customer
 import com.example.domain.model.DashboardQuickMenu
+import com.example.domain.model.DeviceAuditLogRecord
+import com.example.domain.model.DeviceBindingErrorMapper
+import com.example.domain.model.DeviceBindingUiStatus
+import com.example.domain.model.DeviceTransferRequestRecord
+import com.example.domain.model.EmailNormalizer
 import com.example.domain.model.FinancialSummary
+import com.example.domain.model.FriendlyDeviceAuthError
 import com.example.domain.model.LoyaltyCalculator
 import com.example.domain.model.LoyaltyConfig
 import com.example.domain.model.MemberTier
+import com.example.domain.model.NotificationSeverity
+import com.example.domain.model.OfflineCoinFailureRecord
 import com.example.domain.model.PaymentOrderMode
 import com.example.domain.model.PhoneNormalizer
 import com.example.domain.model.Product
@@ -174,6 +182,25 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
 
     val sessionState: StateFlow<SessionState> = repository.sessionFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, SessionState())
+
+    val deviceBindingStatus: StateFlow<DeviceBindingUiStatus> = repository.deviceBindingStatusFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DeviceBindingUiStatus())
+
+    val cashierDevices: StateFlow<List<CashierDeviceRecord>> = repository.cashierDevicesFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val deviceTransferRequests: StateFlow<List<DeviceTransferRequestRecord>> = repository.deviceTransferRequestsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val deviceAuditLogs: StateFlow<List<DeviceAuditLogRecord>> = repository.deviceAuditLogsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _deviceAuthError = MutableStateFlow<FriendlyDeviceAuthError?>(null)
+    val deviceAuthError: StateFlow<FriendlyDeviceAuthError?> = _deviceAuthError.asStateFlow()
+
+    fun dismissDeviceAuthError() {
+        _deviceAuthError.value = null
+    }
 
     val users: StateFlow<List<UserAccount>> = repository.usersFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -1049,7 +1076,9 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
             _showTopLowCoinBanner.value = false
             _lowCoinTopBannerNotification.value = null
             _lowCoinPopupNotification.value = null
+            _deviceAuthError.value = null
             dismissWelcomeTopPopup()
+            repository.logoutDeviceSession()
             sessionPrefs.clearUserSession()
             onDone()
         }
@@ -2906,6 +2935,7 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         password: String,
         noTelepon: String = "",
         fotoUrl: String,
+        email: String = "",
         onSavedWithToken: (String) -> Unit
     ) {
         if (nama.isBlank() || username.isBlank() || password.isBlank()) {
@@ -2913,11 +2943,25 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val existingUser = if (existingId != null) users.value.firstOrNull { it.id == existingId } else null
+        val rawEmail = email.trim().ifBlank { existingUser?.email.orEmpty() }
+        val normEmail = if (rawEmail.isNotBlank()) EmailNormalizer.normalizeStrict(rawEmail) else ""
+        if (rawEmail.isNotBlank() && normEmail.isBlank()) {
+            emitMessage("Format email kasir (Gmail) tidak valid.")
+            return
+        }
         val rawPhone = noTelepon.trim().ifBlank { existingUser?.noTelepon.orEmpty() }
         val norm628 = PhoneNormalizer.normalize628(rawPhone)
         if (norm628.isBlank()) {
             emitMessage("Nomor HP / WhatsApp karyawan wajib diisi dalam format 08... atau 628... (10-14 digit).")
             return
+        }
+        if (existingUser != null) {
+            val oldBound = PhoneNormalizer.normalize628(existingUser.activeDevicePhone)
+                .ifBlank { PhoneNormalizer.normalize628(existingUser.noTelepon) }
+            if (oldBound.isNotBlank() && norm628 != oldBound) {
+                emitMessage("Untuk mengganti nomor HP karyawan, wajib verifikasi kode OTP dari email karyawan melalui tombol Ganti No HP.")
+                return
+            }
         }
         val cleanUsername = username.trim()
         val duplicateUsername = users.value.any {
@@ -2926,6 +2970,15 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         if (duplicateUsername) {
             emitMessage("Username '$cleanUsername' sudah dipakai oleh akun lain. Silakan buat username lain.")
             return
+        }
+        if (normEmail.isNotBlank()) {
+            val duplicateEmail = users.value.any {
+                it.id != existingId && EmailNormalizer.normalizeStrict(it.email) == normEmail
+            }
+            if (duplicateEmail) {
+                emitMessage("Email '$normEmail' sudah dipakai oleh akun kasir lain.")
+                return
+            }
         }
         val duplicatePhone = users.value.any {
             it.id != existingId && PhoneNormalizer.normalize628(it.noTelepon) == norm628
@@ -2938,6 +2991,10 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (repository.isUsernameUsedByOtherAccount(cleanUsername, excludeUserId = existingId)) {
                 emitMessage("Username '$cleanUsername' sudah dipakai oleh akun lain. Silakan buat username lain.")
+                return@launch
+            }
+            if (normEmail.isNotBlank() && repository.isEmailUsedByOtherAccount(normEmail, excludeUserId = existingId)) {
+                emitMessage("Email '$normEmail' sudah dipakai oleh akun kasir lain.")
                 return@launch
             }
             if (repository.isPhoneUsedByOtherAccount(norm628, excludeUserId = existingId)) {
@@ -2999,10 +3056,13 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 username = username.trim(),
                 password = password,
                 role = "Kasir",
-                email = "",
+                email = normEmail,
                 fotoUrl = fotoUrl,
                 noTelepon = norm628,
-                tokenKasir = generatedToken
+                tokenKasir = generatedToken,
+                statusAkun = existingUser?.statusAkun?.ifBlank { "ACTIVE" } ?: "ACTIVE",
+                activeDevicePhone = existingUser?.activeDevicePhone.orEmpty(),
+                sessionToken = existingUser?.sessionToken.orEmpty()
             )
             val res = repository.upsertUser(user)
             _isBusy.value = false
@@ -3086,22 +3146,49 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
         username: String,
         password: String,
         token: String,
-        onSuccess: (UserAccount) -> Unit
+        onSuccess: (UserAccount) -> Unit,
+        cashierEmail: String = "",
+        devicePhone: String = "",
+        deviceLabel: String = "Perangkat Kasir"
     ) {
         viewModelScope.launch {
+            _deviceAuthError.value = null
             val cleanUser = username.trim()
             val cleanToken = token.trim()
+            val normEmail = if (cashierEmail.isNotBlank()) EmailNormalizer.normalizeStrict(cashierEmail) else ""
+            val normPhone = if (devicePhone.isNotBlank()) PhoneNormalizer.normalize628(devicePhone) else ""
+
+            if (cashierEmail.isNotBlank() && normEmail.isBlank()) {
+                val friendly = DeviceBindingErrorMapper.map("INVALID_EMAIL", "Format email kasir (Gmail) tidak valid.")
+                _deviceAuthError.value = friendly
+                emitMessage(friendly.message)
+                return@launch
+            }
+            if (devicePhone.isNotBlank() && normPhone.isBlank()) {
+                val friendly = DeviceBindingErrorMapper.map("INVALID_DEVICE_PHONE", "Format nomor HP perangkat wajib valid (08... atau 628...).")
+                _deviceAuthError.value = friendly
+                emitMessage(friendly.message)
+                return@launch
+            }
             if (cleanUser.isBlank() || password.isBlank() || cleanToken.isBlank()) {
                 emitMessage("Username, kata sandi, dan token kasir dari admin wajib diisi.")
                 return@launch
             }
+
             var matched: UserAccount? = null
             var explicitServerError: String? = null
             if (networkMonitor.isCurrentlyOnline()) {
                 _isBusy.value = true
-                _busyMessage.value = "Memverifikasi akun & token kasir..."
+                _busyMessage.value = "Memverifikasi akun, perangkat 1:1 & token kasir..."
                 val serverRes = withTimeoutOrNull(10_000L) {
-                    repository.loginByCashierCredentialsOnServer(cleanUser, password, cleanToken)
+                    repository.loginByCashierCredentialsOnServer(
+                        username = cleanUser,
+                        password = password,
+                        tokenKasir = cleanToken,
+                        cashierEmail = normEmail,
+                        devicePhone = normPhone,
+                        deviceLabel = deviceLabel
+                    )
                 }
                 _isBusy.value = false
                 if (serverRes != null && serverRes.isSuccess) {
@@ -3109,8 +3196,12 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (serverRes != null) {
                     val err = serverRes.exceptionOrNull()
                     val apiErr = err as? PrivateApiException
-                    if (apiErr != null && apiErr.statusCode in listOf(400, 401, 403, 410, 422)) {
-                        explicitServerError = PrivateApiClient.extractReadableError(err)
+                    if (apiErr != null && apiErr.statusCode in listOf(400, 401, 403, 409, 410, 422)) {
+                        val readable = PrivateApiClient.extractReadableError(err)
+                        explicitServerError = readable
+                        if (apiErr.errorCode.isNotBlank() || apiErr.statusCode in listOf(403, 409)) {
+                            _deviceAuthError.value = DeviceBindingErrorMapper.map(apiErr.errorCode, readable)
+                        }
                     }
                 }
             }
@@ -3118,18 +3209,47 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage(explicitServerError)
                 return@launch
             }
-            if (matched == null) {
+            if (matched == null && normEmail.isNotBlank() && normPhone.isNotBlank()) {
+                val localBindRes = repository.authenticateCashierDeviceLocal(
+                    cashierEmail = normEmail,
+                    username = cleanUser,
+                    password = password,
+                    tokenKasir = cleanToken,
+                    devicePhone = normPhone,
+                    deviceLabel = deviceLabel
+                )
+                if (localBindRes.isSuccess) {
+                    matched = localBindRes.getOrNull()?.user
+                } else {
+                    val err = localBindRes.exceptionOrNull()
+                    val apiErr = err as? PrivateApiException
+                    val readable = apiErr?.message ?: err?.message.orEmpty()
+                    if (apiErr != null) {
+                        _deviceAuthError.value = DeviceBindingErrorMapper.map(apiErr.errorCode, readable)
+                    }
+                    emitMessage(readable.ifBlank { "Gagal memverifikasi perangkat kasir." })
+                    return@launch
+                }
+            } else if (matched == null) {
                 val localUsers = users.value.ifEmpty {
                     withContext(Dispatchers.IO) { db.kasirDao().getUsersOnce().map { it.toDomain() } }
                 }
-                matched = localUsers.firstOrNull {
+                val candidate = localUsers.firstOrNull {
                     it.username.trim() == cleanUser &&
                         it.password == password &&
                         it.tokenKasir.isNotBlank() &&
                         it.tokenKasir.equals(cleanToken, ignoreCase = true)
                 }
+                if (candidate != null && !candidate.statusAkun.equals("ACTIVE", ignoreCase = true)) {
+                    val friendly = DeviceBindingErrorMapper.map("ACCOUNT_BLOCKED", "Akun kasir Anda sedang diblokir oleh Admin.")
+                    _deviceAuthError.value = friendly
+                    emitMessage(friendly.message)
+                    return@launch
+                }
+                matched = candidate
             }
             if (matched != null) {
+                _deviceAuthError.value = null
                 repository.ensureActiveDatabaseSessionForAuth(
                     defaultLabel = matched.nama.ifBlank { "Kasir KU" },
                     seedDefaultOwnerIfEmpty = false
@@ -3150,6 +3270,197 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess(matched)
             } else {
                 emitMessage("Username, kata sandi, atau token kasir tidak sesuai.")
+            }
+        }
+    }
+
+    fun requestPhoneChangeOtp(
+        email: String,
+        newPhone: String,
+        reason: String = "Ganti nomor HP akun",
+        deviceLabel: String = "Bebas Device",
+        onOtpSent: (String) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _busyMessage.value = "Mengirim kode OTP ganti nomor HP ke email..."
+            val res = repository.requestPhoneChangeOtp(
+                email = email,
+                newPhone = newPhone,
+                reason = reason,
+                deviceLabel = deviceLabel
+            )
+            _isBusy.value = false
+            res.onSuccess { msg ->
+                logActivity("Akun", "Kirim OTP Ganti No HP", "$email -> $newPhone")
+                emitMessage(msg)
+                onOtpSent(msg)
+            }.onFailure { err ->
+                val msg = PrivateApiClient.extractReadableError(err)
+                emitMessage(msg)
+                onError(msg)
+            }
+        }
+    }
+
+    fun verifyPhoneChangeOtp(
+        email: String,
+        newPhone: String,
+        otpCode: String,
+        deviceLabel: String = "Bebas Device",
+        onSuccess: (AuthApiResult) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _busyMessage.value = "Memverifikasi OTP email & memperbarui nomor HP..."
+            val res = repository.verifyPhoneChangeOtpAndApply(
+                email = email,
+                newPhone = newPhone,
+                otpCode = otpCode,
+                deviceLabel = deviceLabel,
+                actor = "OTP:${EmailNormalizer.normalizeStrict(email)}"
+            )
+            _isBusy.value = false
+            res.onSuccess { authRes ->
+                _deviceAuthError.value = null
+                val normNew628 = PhoneNormalizer.normalize628(newPhone)
+                val phone08 = PhoneNormalizer.normalize08OrNull(normNew628).orEmpty()
+                val cur = currentUser.value
+                val isSelfOrOwner = authRes.user.isOwner ||
+                    cur == null ||
+                    cur.id == authRes.user.id ||
+                    EmailNormalizer.normalizeStrict(cur.email) == EmailNormalizer.normalizeStrict(email)
+                if (phone08.isNotBlank() && isSelfOrOwner) {
+                    sessionPrefs.saveCoinWaPhone(phone08)
+                    val registered = sessionPrefs.isCloudRegistered(phone08)
+                    _coinUiState.value = _coinUiState.value.copy(
+                        phone08 = phone08,
+                        isCloudRegistered = registered
+                    )
+                    refreshCoinStatus(silent = true)
+                }
+                logActivity("Akun", "Ganti Nomor HP (OTP Email)", "${EmailNormalizer.normalizeStrict(email)} -> $normNew628")
+                emitMessage(authRes.message.ifBlank { "Nomor HP berhasil diganti ke $normNew628." })
+                onSuccess(authRes)
+            }.onFailure { err ->
+                val msg = PrivateApiClient.extractReadableError(err)
+                emitMessage(msg)
+                onError(msg)
+            }
+        }
+    }
+
+    fun submitDeviceTransferRequest(
+        cashierEmail: String,
+        requestedDevicePhone: String,
+        deviceLabel: String,
+        reason: String,
+        @Suppress("UNUSED_PARAMETER") sendOtp: Boolean = true,
+        onDone: (String) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        requestPhoneChangeOtp(
+            email = cashierEmail,
+            newPhone = requestedDevicePhone,
+            reason = reason.ifBlank { "Ganti nomor HP via OTP email" },
+            deviceLabel = deviceLabel.ifBlank { "Bebas Device" },
+            onOtpSent = onDone,
+            onError = onError
+        )
+    }
+
+    fun confirmDeviceTransferOtp(
+        cashierEmail: String,
+        newDevicePhone: String,
+        deviceLabel: String,
+        otpCode: String,
+        onDone: (String) -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        verifyPhoneChangeOtp(
+            email = cashierEmail,
+            newPhone = newDevicePhone,
+            otpCode = otpCode,
+            deviceLabel = deviceLabel.ifBlank { "Bebas Device" },
+            onSuccess = { authRes ->
+                onDone(authRes.message.ifBlank { "Nomor HP berhasil diganti ke ${PhoneNormalizer.normalize628(newDevicePhone)}." })
+            },
+            onError = onError
+        )
+    }
+
+    fun refreshAdminDeviceOverview() {
+        viewModelScope.launch {
+            repository.refreshAdminDeviceOverview()
+        }
+    }
+
+    fun adminUnbindCashierDevice(cashierEmail: String, devicePhone: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _busyMessage.value = "Melepas ikatan perangkat kasir..."
+            val actor = currentUser.value?.username?.ifBlank { "Admin" } ?: "Admin"
+            val res = repository.unbindCashierDevice(cashierEmail, devicePhone, actor)
+            _isBusy.value = false
+            res.onSuccess { msg ->
+                logActivity("Perangkat", "Unbind Device", "Unbind $cashierEmail ($devicePhone)")
+                emitMessage(msg)
+            }.onFailure { err ->
+                emitMessage("Gagal unbind perangkat: ${PrivateApiClient.extractReadableError(err)}")
+            }
+        }
+    }
+
+    fun adminTransferCashierDevice(
+        cashierEmail: String,
+        newDevicePhone: String,
+        newDeviceLabel: String,
+        otpCode: String = "",
+        onDone: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _busyMessage.value = "Memperbarui nomor HP kasir..."
+            val actor = currentUser.value?.username?.ifBlank { "Admin" } ?: "Admin"
+            val res = repository.transferCashierDevice(
+                cashierEmail = cashierEmail,
+                newDevicePhone = newDevicePhone,
+                newDeviceLabel = newDeviceLabel,
+                actor = actor,
+                otpCode = otpCode
+            )
+            _isBusy.value = false
+            res.onSuccess { msg ->
+                logActivity("Perangkat", "Ganti No HP Kasir", "$cashierEmail -> $newDevicePhone")
+                emitMessage(msg)
+                onDone()
+            }.onFailure { err ->
+                val readable = PrivateApiClient.extractReadableError(err)
+                emitMessage("Gagal mengganti nomor HP kasir: $readable")
+                onError(readable)
+            }
+        }
+    }
+
+    fun adminSetCashierOrDeviceBlocked(
+        cashierEmail: String,
+        devicePhone: String,
+        blocked: Boolean
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _busyMessage.value = if (blocked) "Memblokir akun & perangkat..." else "Membuka blokir akun & perangkat..."
+            val actor = currentUser.value?.username?.ifBlank { "Admin" } ?: "Admin"
+            val res = repository.setCashierOrDeviceBlocked(cashierEmail, devicePhone, blocked, actor)
+            _isBusy.value = false
+            res.onSuccess { msg ->
+                logActivity("Perangkat", if (blocked) "Blokir Kasir" else "Buka Blokir Kasir", "$cashierEmail ($devicePhone)")
+                emitMessage(msg)
+            }.onFailure { err ->
+                emitMessage("Gagal memperbarui blokir: ${PrivateApiClient.extractReadableError(err)}")
             }
         }
     }
@@ -3626,9 +3937,16 @@ class KasirViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            val activeOwnerId = currentUser.value?.takeIf { it.isOwner }?.id
-                ?: users.value.firstOrNull { it.isOwner }?.id
-                ?: "USR-OWNER"
+            val ownerAcc = currentUser.value?.takeIf { it.isOwner }
+                ?: users.value.firstOrNull { it.isOwner }
+            val activeOwnerId = ownerAcc?.id ?: "USR-OWNER"
+            val oldBound = PhoneNormalizer.normalize628(ownerAcc?.activeDevicePhone.orEmpty())
+                .ifBlank { PhoneNormalizer.normalize628(ownerAcc?.noTelepon.orEmpty()) }
+                .ifBlank { PhoneNormalizer.normalize628(storeSettings.value.noTelepon) }
+            if (oldBound.isNotBlank() && norm628 != oldBound) {
+                emitMessage("Mengganti nomor HP terdaftar wajib verifikasi kode OTP dari email.")
+                return@launch
+            }
             if (norm628.isNotBlank() &&
                 repository.isPhoneUsedByOtherAccount(
                     normalized628 = norm628,

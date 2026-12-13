@@ -10,9 +10,13 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MarkEmailRead
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -37,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
+import com.example.domain.model.EmailNormalizer
 import com.example.domain.model.PhoneNormalizer
 import com.example.domain.model.UserAccount
 import com.example.ui.theme.DangerRed
@@ -67,21 +72,39 @@ fun LoginScreen(
     val storeSettings by viewModel.storeSettings.collectAsStateWithLifecycle()
     val storeBackup by viewModel.savedStoreProfileBackup.collectAsStateWithLifecycle()
     val accountPurgedNotice by viewModel.accountPurgedNotice.collectAsStateWithLifecycle()
+    val deviceBindingStatus by viewModel.deviceBindingStatus.collectAsStateWithLifecycle()
+    val deviceAuthError by viewModel.deviceAuthError.collectAsStateWithLifecycle()
     val activeStoreLogo = storeSettings.logoUrl.ifBlank { storeBackup.logoUrl }.trim()
 
     var selectedRole by remember { mutableStateOf("Admin") } // "Admin" or "Kasir"
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
+    var cashierEmail by remember { mutableStateOf("") }
+    var cashierDevicePhone by remember { mutableStateOf("") }
+    var cashierDeviceLabel by remember { mutableStateOf("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim().ifBlank { "Perangkat Kasir" }) }
     var cashierUsername by remember { mutableStateOf("") }
     var cashierPassword by remember { mutableStateOf("") }
     var cashierPasswordVisible by remember { mutableStateOf(false) }
     var cashierToken by remember { mutableStateOf("") }
 
     var showRegisterDialog by remember { mutableStateOf(false) }
+    var showTransferDialog by remember { mutableStateOf(false) }
     var pendingVerifyEmail by remember { mutableStateOf<String?>(null) }
     var loginBannerMessage by remember { mutableStateOf<String?>(null) }
     var loginBannerIsError by remember { mutableStateOf(false) }
+
+    LaunchedEffect(deviceBindingStatus) {
+        if (cashierEmail.isBlank() && deviceBindingStatus.cashierEmail.isNotBlank()) {
+            cashierEmail = deviceBindingStatus.cashierEmail
+        }
+        if (cashierDevicePhone.isBlank() && deviceBindingStatus.devicePhone.isNotBlank()) {
+            cashierDevicePhone = deviceBindingStatus.devicePhone
+        }
+        if (deviceBindingStatus.deviceLabel.isNotBlank()) {
+            cashierDeviceLabel = deviceBindingStatus.deviceLabel
+        }
+    }
 
     LaunchedEffect(accountPurgedNotice) {
         val purgedMsg = accountPurgedNotice
@@ -268,33 +291,7 @@ fun LoginScreen(
                         }
 
                         if (selectedRole.equals("Admin", ignoreCase = true)) {
-                            Surface(
-                    color = WarningAmberContainer,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, WarningAmber.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("otp_inbox_spam_info")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.MarkEmailRead,
-                            contentDescription = null,
-                            tint = WarningAmber,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "Informasi Lokasi Email OTP: Kode OTP 6 digit dapat masuk ke Kotak Masuk (Inbox) atau folder Spam/Junk. Silakan periksa kedua folder tersebut apabila kode belum terlihat.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SlateTextPrimary
-                        )
-                    }
-                }
-                OutlinedTextField(
+                            OutlinedTextField(
                                 value = username,
                                 onValueChange = { username = it },
                                 label = { Text("Email / Username Admin") },
@@ -363,7 +360,186 @@ fun LoginScreen(
                             ) {
                                 Text("Masuk", fontWeight = FontWeight.SemiBold)
                             }
+
+                            TextButton(
+                                onClick = { showTransferDialog = true },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("login_admin_change_phone_button")
+                            ) {
+                                Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Ganti Nomor HP Akun (OTP Email)")
+                            }
                         } else {
+                            val isBoundHealthy = deviceBindingStatus.state in setOf("BOUND_ACTIVE", "NEWLY_BOUND", "BOUND_MATCHED")
+                            val isBindAlert = deviceBindingStatus.state in setOf(
+                                "ACCOUNT_BLOCKED",
+                                "DEVICE_BLOCKED",
+                                "EMAIL_BOUND_OTHER_DEVICE",
+                                "DEVICE_BOUND_OTHER_EMAIL",
+                                "SESSION_REVOKED"
+                            )
+                            Surface(
+                                color = when {
+                                    isBoundHealthy -> SuccessGreenContainer
+                                    isBindAlert -> WarningAmberContainer
+                                    else -> PrimaryBlueContainer
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    when {
+                                        isBoundHealthy -> SuccessGreen.copy(alpha = 0.45f)
+                                        isBindAlert -> WarningAmber.copy(alpha = 0.55f)
+                                        else -> PrimaryBlue.copy(alpha = 0.35f)
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("login_device_binding_status_card")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.VerifiedUser,
+                                        contentDescription = "Status Keterikatan Perangkat",
+                                        tint = when {
+                                            isBoundHealthy -> SuccessGreen
+                                            isBindAlert -> WarningAmber
+                                            else -> PrimaryBlue
+                                        },
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = if (isBoundHealthy) {
+                                                "1 Email = 1 No HP (${deviceBindingStatus.devicePhone}) • Bebas Device"
+                                            } else {
+                                                "Aturan: 1 Email = 1 No HP • Bebas Device"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isBoundHealthy) OnSuccessGreenContainer else SlateTextPrimary
+                                        )
+                                        Text(
+                                            text = deviceBindingStatus.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (isBoundHealthy) OnSuccessGreenContainer else SlateTextSecondary
+                                        )
+                                    }
+                                }
+                            }
+
+                            deviceAuthError?.let { authErr ->
+                                Surface(
+                                    color = DangerRedContainer,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.55f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("login_device_auth_error_card")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.WarningAmber,
+                                                contentDescription = null,
+                                                tint = DangerRed,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Text(
+                                                text = authErr.title,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = OnDangerRedContainer
+                                            )
+                                        }
+                                        Text(
+                                            text = authErr.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = OnDangerRedContainer
+                                        )
+                                        if (authErr.showTransferAction) {
+                                            OutlinedButton(
+                                                onClick = { showTransferDialog = true },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("login_request_transfer_button"),
+                                                shape = RoundedCornerShape(8.dp)
+                                            ) {
+                                                Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Ganti Nomor HP (OTP Email)")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = cashierEmail,
+                                onValueChange = {
+                                    cashierEmail = it
+                                    viewModel.dismissDeviceAuthError()
+                                },
+                                label = { Text("Email Kasir (Gmail) *") },
+                                placeholder = { Text("kasir@gmail.com") },
+                                leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Email,
+                                    imeAction = ImeAction.Next
+                                ),
+                                isError = cashierEmail.isNotBlank() && !EmailNormalizer.isValidEmail(cashierEmail),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("login_cashier_email_input"),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+
+                            val normDevice628 = remember(cashierDevicePhone) { PhoneNormalizer.normalize628(cashierDevicePhone) }
+                            OutlinedTextField(
+                                value = cashierDevicePhone,
+                                onValueChange = { raw ->
+                                    cashierDevicePhone = raw.filter { ch -> ch.isDigit() || ch == '+' }
+                                    viewModel.dismissDeviceAuthError()
+                                },
+                                label = { Text("Nomor HP Akun (08... / 628...) *") },
+                                placeholder = { Text("081234567890 atau 6281234567890") },
+                                leadingIcon = { Icon(Icons.Default.PhoneAndroid, contentDescription = null) },
+                                supportingText = {
+                                    Text(
+                                        text = when {
+                                            cashierDevicePhone.isBlank() -> "1 Email = 1 No HP (bebas login dari perangkat mana saja)."
+                                            normDevice628.isBlank() -> "Format nomor tidak valid (gunakan 08... atau 628..., 11-15 digit)."
+                                            else -> "Nomor HP Terdaftar: $normDevice628"
+                                        }
+                                    )
+                                },
+                                isError = cashierDevicePhone.isNotBlank() && normDevice628.isBlank(),
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Phone,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("login_cashier_phone_input"),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+
                             OutlinedTextField(
                                 value = cashierUsername,
                                 onValueChange = { cashierUsername = it },
@@ -417,12 +593,20 @@ fun LoginScreen(
                                 ),
                                 keyboardActions = KeyboardActions(
                                     onDone = {
-                                        viewModel.loginByCashierCredentials(
-                                            username = cashierUsername,
-                                            password = cashierPassword,
-                                            token = cashierToken,
-                                            onSuccess = onLoginSuccess
-                                        )
+                                        if (cashierEmail.isBlank() || cashierDevicePhone.isBlank()) {
+                                            loginBannerIsError = true
+                                            loginBannerMessage = "Email kasir (Gmail) dan nomor HP perangkat wajib diisi untuk verifikasi 1:1."
+                                        } else {
+                                            viewModel.loginByCashierCredentials(
+                                                username = cashierUsername,
+                                                password = cashierPassword,
+                                                token = cashierToken,
+                                                onSuccess = onLoginSuccess,
+                                                cashierEmail = cashierEmail,
+                                                devicePhone = cashierDevicePhone,
+                                                deviceLabel = cashierDeviceLabel
+                                            )
+                                        }
                                     }
                                 ),
                                 modifier = Modifier
@@ -433,12 +617,20 @@ fun LoginScreen(
 
                             Button(
                                 onClick = {
-                                    viewModel.loginByCashierCredentials(
-                                        username = cashierUsername,
-                                        password = cashierPassword,
-                                        token = cashierToken,
-                                        onSuccess = onLoginSuccess
-                                    )
+                                    if (cashierEmail.isBlank() || cashierDevicePhone.isBlank()) {
+                                        loginBannerIsError = true
+                                        loginBannerMessage = "Email kasir (Gmail) dan nomor HP perangkat wajib diisi untuk verifikasi 1:1."
+                                    } else {
+                                        viewModel.loginByCashierCredentials(
+                                            username = cashierUsername,
+                                            password = cashierPassword,
+                                            token = cashierToken,
+                                            onSuccess = onLoginSuccess,
+                                            cashierEmail = cashierEmail,
+                                            devicePhone = cashierDevicePhone,
+                                            deviceLabel = cashierDeviceLabel
+                                        )
+                                    }
                                 },
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -447,7 +639,19 @@ fun LoginScreen(
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue)
                             ) {
-                                Text("Masuk Kasir", fontWeight = FontWeight.SemiBold)
+                                Text("Aktivasi & Masuk Kasir", fontWeight = FontWeight.SemiBold)
+                            }
+
+                            TextButton(
+                                onClick = { showTransferDialog = true },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("login_open_transfer_dialog_button")
+                            ) {
+                                Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Ganti Nomor HP? Verifikasi OTP Email")
                             }
                         }
 
@@ -503,6 +707,231 @@ fun LoginScreen(
             }
         )
     }
+
+    if (showTransferDialog) {
+        val prefilledEmail = remember(selectedRole, username, cashierEmail) {
+            if (selectedRole.equals("Admin", ignoreCase = true) && EmailNormalizer.isValidEmail(username)) {
+                username.trim()
+            } else {
+                cashierEmail
+            }
+        }
+        DeviceTransferRequestDialog(
+            viewModel = viewModel,
+            initialEmail = prefilledEmail,
+            initialNewPhone = if (selectedRole.equals("Kasir", ignoreCase = true)) cashierDevicePhone else "",
+            initialDeviceLabel = cashierDeviceLabel,
+            onDismiss = { showTransferDialog = false },
+            onTransferCompleted = { transferredEmail, transferredPhone ->
+                if (!selectedRole.equals("Admin", ignoreCase = true)) {
+                    cashierEmail = transferredEmail
+                    cashierDevicePhone = transferredPhone
+                } else {
+                    username = transferredEmail
+                }
+                showTransferDialog = false
+                loginBannerIsError = false
+                loginBannerMessage = "Nomor HP berhasil diganti ke $transferredPhone! Silakan masuk dengan nomor HP baru Anda."
+            }
+        )
+    }
+}
+
+@Composable
+private fun DeviceTransferRequestDialog(
+    viewModel: KasirViewModel,
+    initialEmail: String,
+    initialNewPhone: String,
+    initialDeviceLabel: String,
+    onDismiss: () -> Unit,
+    onTransferCompleted: (email: String, phone: String) -> Unit
+) {
+    var email by remember { mutableStateOf(initialEmail) }
+    var newPhone by remember { mutableStateOf(initialNewPhone) }
+    var deviceLabel by remember { mutableStateOf(initialDeviceLabel.ifBlank { "Bebas Device" }) }
+    var reason by remember { mutableStateOf("Ganti nomor HP akun") }
+    var otpSent by remember { mutableStateOf(false) }
+    var otpCode by remember { mutableStateOf("") }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
+
+    val normEmail = remember(email) { EmailNormalizer.normalizeStrict(email) }
+    val normPhone = remember(newPhone) { PhoneNormalizer.normalize628(newPhone) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Ganti Nomor HP (OTP Email)") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "1 email hanya terikat ke 1 nomor HP dan bebas digunakan di perangkat mana saja. Mengganti nomor HP wajib memverifikasi kode OTP 6 digit dari email akun.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SlateTextSecondary
+                )
+                if (!statusMsg.isNullOrBlank()) {
+                    Surface(
+                        color = if (statusIsError) DangerRedContainer else SuccessGreenContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("transfer_dialog_status_banner")
+                    ) {
+                        Text(
+                            text = statusMsg.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (statusIsError) OnDangerRedContainer else OnSuccessGreenContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("Email Akun (Gmail) *") },
+                    singleLine = true,
+                    enabled = !otpSent,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    isError = email.isNotBlank() && normEmail.isBlank(),
+                    modifier = Modifier.fillMaxWidth().testTag("transfer_email_input")
+                )
+                OutlinedTextField(
+                    value = newPhone,
+                    onValueChange = { raw -> newPhone = raw.filter { ch -> ch.isDigit() || ch == '+' } },
+                    label = { Text("Nomor HP Baru (08... / 628...) *") },
+                    singleLine = true,
+                    enabled = !otpSent,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    isError = newPhone.isNotBlank() && normPhone.isBlank(),
+                    modifier = Modifier.fillMaxWidth().testTag("transfer_phone_input")
+                )
+                OutlinedTextField(
+                    value = reason,
+                    onValueChange = { reason = it },
+                    label = { Text("Catatan (Opsional)") },
+                    singleLine = true,
+                    enabled = !otpSent,
+                    modifier = Modifier.fillMaxWidth().testTag("transfer_reason_input")
+                )
+                if (otpSent) {
+                    Surface(
+                        color = WarningAmberContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, WarningAmber.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth().testTag("transfer_otp_location_info")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(8.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MarkEmailRead,
+                                contentDescription = null,
+                                tint = WarningAmber,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Kode OTP dikirim ke Kotak Masuk (Inbox) atau folder Spam/Junk email terdaftar.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SlateTextPrimary
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = otpCode,
+                        onValueChange = { raw -> otpCode = raw.filter(Char::isDigit).take(6) },
+                        label = { Text("Kode OTP dari Email (6 Digit) *") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth().testTag("transfer_otp_input")
+                    )
+                    TextButton(
+                        onClick = {
+                            statusMsg = null
+                            viewModel.requestPhoneChangeOtp(
+                                email = email,
+                                newPhone = newPhone,
+                                reason = reason,
+                                deviceLabel = deviceLabel,
+                                onOtpSent = { msg ->
+                                    statusIsError = false
+                                    statusMsg = msg
+                                },
+                                onError = { err ->
+                                    statusIsError = true
+                                    statusMsg = err
+                                }
+                            )
+                        },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("transfer_resend_otp_button")
+                    ) {
+                        Text("Kirim Ulang Kode OTP")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (!otpSent) {
+                Button(
+                    onClick = {
+                        statusMsg = null
+                        viewModel.requestPhoneChangeOtp(
+                            email = email,
+                            newPhone = newPhone,
+                            reason = reason,
+                            deviceLabel = deviceLabel,
+                            onOtpSent = { msg ->
+                                statusIsError = false
+                                statusMsg = msg
+                                otpSent = true
+                            },
+                            onError = { err ->
+                                statusIsError = true
+                                statusMsg = err
+                            }
+                        )
+                    },
+                    enabled = normEmail.isNotBlank() && normPhone.isNotBlank(),
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("transfer_submit_request_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue)
+                ) {
+                    Text("Kirim Kode OTP ke Email")
+                }
+            } else {
+                Button(
+                    onClick = {
+                        viewModel.verifyPhoneChangeOtp(
+                            email = email,
+                            newPhone = newPhone,
+                            otpCode = otpCode,
+                            deviceLabel = deviceLabel,
+                            onSuccess = {
+                                onTransferCompleted(normEmail, normPhone)
+                            },
+                            onError = { err ->
+                                statusIsError = true
+                                statusMsg = err
+                            }
+                        )
+                    },
+                    enabled = otpCode.length == 6,
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("transfer_verify_otp_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue)
+                ) {
+                    Text("Verifikasi OTP & Ganti No HP")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+            ) {
+                Text("Tutup")
+            }
+        }
+    )
 }
 
 @Composable

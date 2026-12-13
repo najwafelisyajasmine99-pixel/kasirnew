@@ -74,8 +74,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.domain.model.CoinPackage
 import com.example.domain.model.DashboardQuickMenu
+import com.example.domain.model.isPromoBannerEligible
 import com.example.ui.components.CoinLetterBadge
+import com.example.ui.components.CoinPromoPosterDialog
 import com.example.ui.components.HeaderCoinSummaryChip
 import com.example.ui.components.HeaderNotificationPopupDialog
 import com.example.ui.components.HeaderNotificationStrip
@@ -136,11 +139,36 @@ fun OwnerMainScreen(
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var currentPage by remember { mutableStateOf(OwnerPage.DASHBOARD) }
+    var activePromoDialogPackage by remember { mutableStateOf<CoinPackage?>(null) }
+    var sessionShownPromoIds by remember { mutableStateOf(emptySet<String>()) }
 
     LaunchedEffect(shouldAutoOpenPusatCoin) {
         if (shouldAutoOpenPusatCoin) {
             currentPage = OwnerPage.PUSAT_COIN
             viewModel.consumeAutoOpenPusatCoin()
+        }
+    }
+
+    LaunchedEffect(coinState.packages, profileSetupCompleted, lowCoinPopupNotification, currentPage) {
+        if (!profileSetupCompleted || lowCoinPopupNotification != null || activePromoDialogPackage != null) {
+            return@LaunchedEffect
+        }
+        if (currentPage == OwnerPage.PUSAT_COIN || currentPage == OwnerPage.CHECKOUT) {
+            return@LaunchedEffect
+        }
+        val now = System.currentTimeMillis()
+        val eligible = coinState.packages.filter { isPromoBannerEligible(it) }
+        for (pkg in eligible) {
+            if (pkg.id in sessionShownPromoIds) continue
+            val intervalMs = pkg.promoIntervalMinutes.coerceAtLeast(0) * 60_000L
+            val lastShown = viewModel.getPromoLastShownMs(pkg.id)
+            val shouldShow = if (intervalMs <= 0L) true else (lastShown <= 0L || (now - lastShown) >= intervalMs)
+            if (shouldShow) {
+                sessionShownPromoIds = sessionShownPromoIds + pkg.id
+                viewModel.markPromoShownNow(pkg.id)
+                activePromoDialogPackage = pkg
+                break
+            }
         }
     }
 
@@ -526,6 +554,19 @@ fun OwnerMainScreen(
                 },
                 onDismiss = { viewModel.dismissLowCoinPopupNotification() }
             )
+        }
+        if (lowCoinPopupNotification == null) {
+            activePromoDialogPackage?.let { promoPkg ->
+                CoinPromoPosterDialog(
+                    pkg = promoPkg,
+                    onClaimPromo = { pkg ->
+                        viewModel.selectPromoPackage(pkg.id)
+                        activePromoDialogPackage = null
+                        currentPage = OwnerPage.PUSAT_COIN
+                    },
+                    onDismiss = { activePromoDialogPackage = null }
+                )
+            }
         }
     }
 

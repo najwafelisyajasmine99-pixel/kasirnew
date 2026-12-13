@@ -7,8 +7,11 @@ import android.net.Uri
 import com.example.BuildConfig
 import com.example.data.local.ActivityLogEntity
 import com.example.data.local.CashFlowEntity
+import com.example.data.local.CashierDeviceAuditLogEntity
+import com.example.data.local.CashierDeviceEntity
 import com.example.data.local.CustomItemHistoryEntity
 import com.example.data.local.CustomerEntity
+import com.example.data.local.DeviceTransferRequestEntity
 import com.example.data.local.KasirDao
 import com.example.data.local.ProductDiscountEntity
 import com.example.data.local.ProductEntity
@@ -26,8 +29,13 @@ import com.example.data.local.UserEntity
 import com.example.domain.model.ActivityLog
 import com.example.domain.model.CartItem
 import com.example.domain.model.CashFlowRecord
+import com.example.domain.model.CashierDeviceRecord
 import com.example.domain.model.CustomItemHistory
 import com.example.domain.model.Customer
+import com.example.domain.model.DeviceAuditLogRecord
+import com.example.domain.model.DeviceBindingUiStatus
+import com.example.domain.model.DeviceTransferRequestRecord
+import com.example.domain.model.EmailNormalizer
 import com.example.domain.model.LoyaltyConfig
 import com.example.domain.model.PhoneNormalizer
 import com.example.domain.model.Product
@@ -116,6 +124,48 @@ class KasirRepository(
         const val LOCAL_LIMITED_DB_ID = "LOCAL_LIMITED_DB"
         const val MAX_LOCAL_DAILY_TRANSACTIONS = 20
 
+        @Volatile
+        private var cachedBindingHeaders: Triple<String, String, String> = Triple("", "", "")
+
+        private fun extractEpochFromStoredToken(stored: String): Int {
+            val clean = stored.trim()
+            return when {
+                clean.startsWith("EPOCH:") ->
+                    clean.removePrefix("EPOCH:").substringBefore(":").toIntOrNull()?.coerceAtLeast(1) ?: 1
+                clean.startsWith("REVOKED:") ->
+                    clean.removePrefix("REVOKED:").toIntOrNull()?.coerceAtLeast(1) ?: 1
+                clean.startsWith("SES.v") ->
+                    clean.removePrefix("SES.v").substringBefore(".").toIntOrNull()?.coerceAtLeast(1) ?: 1
+                else -> 1
+            }
+        }
+
+        private fun buildActiveEpochKey(epoch: Int, phone628: String): String =
+            "EPOCH:${epoch.coerceAtLeast(1)}:$phone628"
+
+        private fun issueMultiDeviceToken(epoch: Int, phone628: String): String =
+            "SES.v${epoch.coerceAtLeast(1)}.$phone628.${java.util.UUID.randomUUID()}"
+
+        private fun isTokenValidForEpoch(
+            userStoredToken: String,
+            candidateToken: String,
+            expectedPhone628: String
+        ): Boolean {
+            val stored = userStoredToken.trim()
+            val candidate = candidateToken.trim()
+            if (stored.isBlank() || candidate.isBlank() || expectedPhone628.isBlank()) return false
+            if (stored.startsWith("REVOKED")) return false
+            if (stored.startsWith("EPOCH:")) {
+                val parts = stored.split(":")
+                val storedEpoch = parts.getOrNull(1)?.toIntOrNull() ?: return false
+                val storedPhone = parts.getOrNull(2).orEmpty()
+                if (storedPhone != expectedPhone628) return false
+                val prefix = "SES.v$storedEpoch.$expectedPhone628."
+                return candidate.startsWith(prefix) && candidate.length > prefix.length
+            }
+            return stored == candidate
+        }
+
         fun countDistinctCategories(products: List<Product>): Int =
             products.map { it.kategori.trim().ifBlank { "Umum" }.lowercase() }.toSet().size
 
@@ -142,7 +192,15 @@ class KasirRepository(
         }
     }
 
+    init {
+        PrivateApiClient.deviceBindingHeadersProvider = { cachedBindingHeaders }
+    }
+
     val sessionFlow: Flow<SessionState> = sessionPrefs.sessionFlow
+    val deviceBindingStatusFlow: Flow<DeviceBindingUiStatus> = sessionPrefs.deviceBindingStatusFlow
+    val cashierDevicesFlow: Flow<List<CashierDeviceRecord>> = dao.observeCashierDevices().map { list -> list.map { it.toDomain() } }
+    val deviceTransferRequestsFlow: Flow<List<DeviceTransferRequestRecord>> = dao.observeDeviceTransferRequests().map { list -> list.map { it.toDomain() } }
+    val deviceAuditLogsFlow: Flow<List<DeviceAuditLogRecord>> = dao.observeDeviceAuditLogs().map { list -> list.map { it.toDomain() } }
     val usersFlow: Flow<List<UserAccount>> = dao.observeUsers().map { list -> list.map { it.toDomain() } }
     val customersFlow: Flow<List<Customer>> = dao.observeCustomers().map { list -> list.map { it.toDomain() } }
     val productsFlow: Flow<List<Product>> = dao.observeProducts().map { list -> list.map { it.toDomain() } }
@@ -377,39 +435,1218 @@ class KasirRepository(
     suspend fun loginByCashierCredentialsOnServer(
         username: String,
         password: String,
-        tokenKasir: String
+        tokenKasir: String,
+        cashierEmail: String = "",
+        devicePhone: String = "",
+        deviceLabel: String = ""
     ): Result<AuthApiResult> = withContext(Dispatchers.IO) {
         runCatching {
             val baseUrl = resolveConfiguredBaseUrl()
             val clientKey = resolveConfiguredClientKey()
+            val normEmail = EmailNormalizer.normalizeStrict(cashierEmail)
+            val normPhone = PhoneNormalizer.normalize628(devicePhone)
             try {
                 val authRes = PrivateApiClient.loginCashierCredentials(
                     baseUrl = baseUrl,
                     username = username,
                     password = password,
                     tokenKasir = tokenKasir,
-                    clientKey = clientKey
+                    clientKey = clientKey,
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    deviceLabel = deviceLabel
                 )
-                persistServerAuthSession(baseUrl, clientKey, authRes, syncUsers = true)
+                persistServerAuthSession(
+                    baseUrl = baseUrl,
+                    clientKey = clientKey,
+                    authRes = authRes,
+                    syncUsers = true,
+                    explicitDevicePhone = normPhone,
+                    explicitDeviceLabel = deviceLabel
+                )
                 authRes
             } catch (err: Throwable) {
                 if (PrivateApiClient.isAccountPurgedError(err)) {
                     purgeAllAccountDataLocally()
+                } else if (err is PrivateApiException && err.errorCode.isNotBlank()) {
+                    val mappedStatus = when (err.errorCode.uppercase()) {
+                        "EMAIL_BOUND_TO_OTHER_DEVICE" -> "EMAIL_BOUND_OTHER_DEVICE"
+                        "DEVICE_BOUND_TO_OTHER_EMAIL" -> "DEVICE_BOUND_OTHER_EMAIL"
+                        "ACCOUNT_BLOCKED" -> "ACCOUNT_BLOCKED"
+                        "DEVICE_BLOCKED" -> "DEVICE_BLOCKED"
+                        "SESSION_REVOKED", "DEVICE_UNBOUND" -> "SESSION_REVOKED"
+                        else -> ""
+                    }
+                    if (mappedStatus.isNotBlank() && (normEmail.isNotBlank() || normPhone.isNotBlank())) {
+                        sessionPrefs.saveDeviceBindingContext(
+                            cashierEmail = normEmail,
+                            devicePhone628 = normPhone,
+                            deviceLabel = deviceLabel,
+                            status = mappedStatus,
+                            boundAtMs = 0L
+                        )
+                    }
+                    appendLocalDeviceAuditLog(
+                        eventType = "LOGIN_DENIED_${err.errorCode.uppercase()}",
+                        cashierEmail = normEmail.ifBlank { cashierEmail.trim().lowercase() },
+                        devicePhone = normPhone.ifBlank { devicePhone.trim() },
+                        actor = normEmail.ifBlank { username.trim() },
+                        status = "DENIED",
+                        detail = err.message
+                    )
                 }
                 throw err
             }
         }
     }
 
+    suspend fun authenticateCashierDeviceLocal(
+        cashierEmail: String,
+        username: String,
+        password: String,
+        tokenKasir: String,
+        devicePhone: String,
+        deviceLabel: String = "Perangkat Kasir"
+    ): Result<AuthApiResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normEmail = EmailNormalizer.normalizeStrict(cashierEmail)
+            if (normEmail.isBlank()) {
+                throw PrivateApiException(
+                    statusCode = 400,
+                    message = "Email kasir (Gmail) wajib diisi dengan format email valid.",
+                    errorCode = "INVALID_EMAIL"
+                )
+            }
+            val normPhone = PhoneNormalizer.normalize628(devicePhone)
+            if (normPhone.isBlank()) {
+                throw PrivateApiException(
+                    statusCode = 400,
+                    message = "Nomor HP perangkat wajib valid (awalan 08... atau 628...).",
+                    errorCode = "INVALID_DEVICE_PHONE"
+                )
+            }
+            val cleanUser = username.trim()
+            val cleanToken = tokenKasir.trim()
+            val cleanLabel = deviceLabel.trim().ifBlank { "Perangkat Kasir" }
+            val allUsers = dao.getUsersOnce()
+
+            val byEmail = allUsers.firstOrNull {
+                EmailNormalizer.normalizeStrict(it.email) == normEmail ||
+                    it.email.trim().equals(normEmail, ignoreCase = true)
+            }
+            val byUsername = if (cleanUser.isNotBlank()) {
+                allUsers.firstOrNull { it.username.trim().equals(cleanUser, ignoreCase = true) }
+            } else null
+
+            val matchedUser = when {
+                byEmail != null && byUsername != null && byEmail.id != byUsername.id -> {
+                    appendLocalDeviceAuditLog(
+                        eventType = "LOGIN_DENIED_CREDENTIALS",
+                        cashierEmail = normEmail,
+                        devicePhone = normPhone,
+                        actor = cleanUser.ifBlank { normEmail },
+                        status = "DENIED",
+                        detail = "Email kasir dan username tidak cocok pada akun yang sama."
+                    )
+                    throw PrivateApiException(
+                        statusCode = 401,
+                        message = "Email kasir dan username tidak cocok pada akun yang sama.",
+                        errorCode = "INVALID_CREDENTIALS"
+                    )
+                }
+                byEmail != null -> byEmail
+                byUsername != null && byUsername.email.isBlank() -> byUsername
+                else -> null
+            }
+
+            if (matchedUser == null) {
+                appendLocalDeviceAuditLog(
+                    eventType = "LOGIN_DENIED_NOT_FOUND",
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    actor = cleanUser.ifBlank { normEmail },
+                    status = "DENIED",
+                    detail = "Akun kasir tidak ditemukan."
+                )
+                throw PrivateApiException(
+                    statusCode = 401,
+                    message = "Akun kasir dengan email tersebut tidak ditemukan.",
+                    errorCode = "USER_NOT_FOUND"
+                )
+            }
+            if (matchedUser.password != password) {
+                appendLocalDeviceAuditLog(
+                    eventType = "LOGIN_DENIED_PASSWORD",
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    actor = normEmail,
+                    status = "DENIED",
+                    detail = "Password kasir salah."
+                )
+                throw PrivateApiException(
+                    statusCode = 401,
+                    message = "Password kasir tidak sesuai.",
+                    errorCode = "INVALID_CREDENTIALS"
+                )
+            }
+            if (matchedUser.tokenKasir.isNotBlank() && !matchedUser.tokenKasir.equals(cleanToken, ignoreCase = true)) {
+                appendLocalDeviceAuditLog(
+                    eventType = "LOGIN_DENIED_TOKEN",
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    actor = normEmail,
+                    status = "DENIED",
+                    detail = "Token akses kasir tidak valid."
+                )
+                throw PrivateApiException(
+                    statusCode = 401,
+                    message = "Token kasir tidak valid.",
+                    errorCode = "INVALID_CASHIER_TOKEN"
+                )
+            }
+            if (!matchedUser.statusAkun.equals("ACTIVE", ignoreCase = true)) {
+                sessionPrefs.saveDeviceBindingContext(
+                    cashierEmail = normEmail,
+                    devicePhone628 = normPhone,
+                    deviceLabel = cleanLabel,
+                    status = "ACCOUNT_BLOCKED",
+                    boundAtMs = 0L
+                )
+                appendLocalDeviceAuditLog(
+                    eventType = "LOGIN_DENIED_BLOCKED_ACCOUNT",
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    actor = normEmail,
+                    status = "DENIED",
+                    detail = "Login ditolak karena akun kasir diblokir/nonaktif."
+                )
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Akun kasir Anda sedang diblokir oleh Admin.",
+                    errorCode = "ACCOUNT_BLOCKED"
+                )
+            }
+
+            val existingDevice = dao.getCashierDeviceByPhone(normPhone)
+            if (existingDevice != null && existingDevice.statusDevice.equals("BLOCKED", ignoreCase = true)) {
+                sessionPrefs.saveDeviceBindingContext(
+                    cashierEmail = normEmail,
+                    devicePhone628 = normPhone,
+                    deviceLabel = cleanLabel,
+                    status = "DEVICE_BLOCKED",
+                    boundAtMs = 0L
+                )
+                appendLocalDeviceAuditLog(
+                    eventType = "LOGIN_DENIED_BLOCKED_DEVICE",
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    actor = normEmail,
+                    status = "DENIED",
+                    detail = "Nomor HP perangkat diblokir oleh Admin."
+                )
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Nomor HP perangkat ini diblokir oleh Admin.",
+                    errorCode = "DEVICE_BLOCKED"
+                )
+            }
+
+            val boundDeviceByEmail = dao.getCashierDeviceByEmail(normEmail)
+                ?.takeIf { it.statusDevice.equals("ACTIVE", ignoreCase = true) }
+            val preBoundUserPhone = PhoneNormalizer.normalize628(matchedUser.activeDevicePhone)
+                .ifBlank { boundDeviceByEmail?.devicePhone.orEmpty() }
+            val userBoundPhone = preBoundUserPhone
+                .ifBlank { PhoneNormalizer.normalize628(matchedUser.noTelepon) }
+
+            if (userBoundPhone.isNotBlank() && userBoundPhone != normPhone) {
+                sessionPrefs.saveDeviceBindingContext(
+                    cashierEmail = normEmail,
+                    devicePhone628 = normPhone,
+                    deviceLabel = cleanLabel,
+                    status = "EMAIL_BOUND_OTHER_DEVICE",
+                    boundAtMs = 0L
+                )
+                appendLocalDeviceAuditLog(
+                    eventType = "LOGIN_DENIED_CONFLICT",
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    previousDevicePhone = userBoundPhone,
+                    actor = normEmail,
+                    status = "DENIED",
+                    detail = "1 akun email hanya berlaku untuk 1 nomor HP terdaftar ($userBoundPhone)."
+                )
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "1 akun email ($normEmail) hanya berlaku untuk 1 nomor HP terdaftar (${maskPhoneForDisplay(userBoundPhone)}). Ganti nomor HP menggunakan kode OTP email jika nomor berubah.",
+                    errorCode = "EMAIL_BOUND_TO_OTHER_DEVICE"
+                )
+            }
+
+            val otherUserOnPhone = allUsers.firstOrNull {
+                it.id != matchedUser.id && (
+                    PhoneNormalizer.normalize628(it.activeDevicePhone) == normPhone ||
+                        PhoneNormalizer.normalize628(it.noTelepon) == normPhone
+                    )
+            }
+            val deviceBoundOtherEmail = existingDevice != null &&
+                existingDevice.statusDevice.equals("ACTIVE", ignoreCase = true) &&
+                existingDevice.boundEmail.isNotBlank() &&
+                !existingDevice.boundEmail.equals(normEmail, ignoreCase = true)
+            if (otherUserOnPhone != null || deviceBoundOtherEmail) {
+                sessionPrefs.saveDeviceBindingContext(
+                    cashierEmail = normEmail,
+                    devicePhone628 = normPhone,
+                    deviceLabel = cleanLabel,
+                    status = "DEVICE_BOUND_OTHER_EMAIL",
+                    boundAtMs = 0L
+                )
+                appendLocalDeviceAuditLog(
+                    eventType = "LOGIN_DENIED_DEVICE_CONFLICT",
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    actor = normEmail,
+                    status = "DENIED",
+                    detail = "Nomor HP sudah terikat ke email kasir lain."
+                )
+                throw PrivateApiException(
+                    statusCode = 409,
+                    message = "Nomor HP ini sudah dipakai dan terikat pada akun email lain.",
+                    errorCode = "DEVICE_BOUND_TO_OTHER_EMAIL"
+                )
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val newlyBound = preBoundUserPhone.isBlank()
+            val expectedEpochKeyPrefix = "EPOCH:"
+            val activeEpoch = if (matchedUser.sessionToken.startsWith(expectedEpochKeyPrefix)) {
+                val storedPhone = matchedUser.sessionToken.split(":").getOrNull(2).orEmpty()
+                if (storedPhone == normPhone) {
+                    extractEpochFromStoredToken(matchedUser.sessionToken)
+                } else {
+                    extractEpochFromStoredToken(matchedUser.sessionToken) + 1
+                }
+            } else if (matchedUser.sessionToken.startsWith("REVOKED")) {
+                extractEpochFromStoredToken(matchedUser.sessionToken)
+            } else {
+                extractEpochFromStoredToken(matchedUser.sessionToken)
+            }
+            val activeEpochKey = buildActiveEpochKey(activeEpoch, normPhone)
+            val newSessionToken = issueMultiDeviceToken(activeEpoch, normPhone)
+            val boundAtMs = existingDevice?.boundAt?.takeIf { it > 0L && !newlyBound } ?: nowMs
+
+            val updatedUser = matchedUser.copy(
+                email = normEmail,
+                noTelepon = matchedUser.noTelepon.ifBlank { normPhone },
+                statusAkun = "ACTIVE",
+                activeDevicePhone = normPhone,
+                sessionToken = activeEpochKey,
+                pendingSync = isCloudSyncEnabled()
+            )
+            dao.upsertUser(updatedUser)
+
+            val updatedDevice = CashierDeviceEntity(
+                devicePhone = normPhone,
+                deviceLabel = cleanLabel,
+                statusDevice = "ACTIVE",
+                boundEmail = normEmail,
+                boundAt = boundAtMs,
+                lastSeen = nowMs
+            )
+            dao.upsertCashierDevice(updatedDevice)
+
+            val bindState = if (newlyBound) "NEWLY_BOUND" else "BOUND_MATCHED"
+            sessionPrefs.saveAuthToken(newSessionToken)
+            sessionPrefs.saveDeviceBindingContext(
+                cashierEmail = normEmail,
+                devicePhone628 = normPhone,
+                deviceLabel = cleanLabel,
+                status = bindState,
+                boundAtMs = boundAtMs
+            )
+            cachedBindingHeaders = Triple(normEmail, normPhone, cleanLabel)
+
+            appendLocalDeviceAuditLog(
+                eventType = if (newlyBound) "BIND_CREATED" else "LOGIN_SUCCESS",
+                cashierEmail = normEmail,
+                devicePhone = normPhone,
+                actor = normEmail,
+                status = "SUCCESS",
+                detail = if (newlyBound) {
+                    "Pengikatan 1 Email = 1 No HP ($normEmail <-> $normPhone) berhasil (Bebas Device)."
+                } else {
+                    "Login kasir berhasil (Bebas Device) dengan nomor HP terikat $normPhone."
+                }
+            )
+
+            AuthApiResult(
+                token = newSessionToken,
+                user = updatedUser.toDomain().copy(sessionToken = newSessionToken),
+                message = if (newlyBound) {
+                    "Email & nomor HP berhasil diikat 1:1 (Bebas Device)."
+                } else {
+                    "Login kasir berhasil."
+                },
+                bindingStatus = bindState,
+                deviceRecord = updatedDevice.toDomain()
+            )
+        }
+    }
+
+    suspend fun validateOperationalDeviceSessionLocal(
+        userId: String,
+        cashierEmail: String,
+        devicePhone: String,
+        sessionToken: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normEmail = EmailNormalizer.normalizeStrict(cashierEmail)
+            val normPhone = PhoneNormalizer.normalize628(devicePhone)
+            if (normEmail.isBlank() || normPhone.isBlank() || sessionToken.isBlank()) {
+                throw PrivateApiException(
+                    statusCode = 401,
+                    message = "Header autentikasi (email, no HP, token sesi) wajib lengkap.",
+                    errorCode = "SESSION_REVOKED"
+                )
+            }
+            val user = dao.getUserById(userId)
+                ?: dao.getUsersOnce().firstOrNull { EmailNormalizer.normalizeStrict(it.email) == normEmail }
+                ?: throw PrivateApiException(
+                    statusCode = 401,
+                    message = "Akun kasir tidak ditemukan atau sesi dicabut.",
+                    errorCode = "SESSION_REVOKED"
+                )
+
+            if (!user.statusAkun.equals("ACTIVE", ignoreCase = true)) {
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Akun kasir diblokir oleh Admin.",
+                    errorCode = "ACCOUNT_BLOCKED"
+                )
+            }
+            val userEmail = EmailNormalizer.normalizeStrict(user.email)
+            val userPhone = PhoneNormalizer.normalize628(user.activeDevicePhone)
+                .ifBlank { PhoneNormalizer.normalize628(user.noTelepon) }
+            if (userEmail != normEmail) {
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Email kasir tidak cocok dengan pemilik sesi aktif.",
+                    errorCode = "EMAIL_MISMATCH"
+                )
+            }
+            if (userPhone.isBlank()) {
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Ikatan nomor HP kasir telah dilepas Admin.",
+                    errorCode = "DEVICE_UNBOUND"
+                )
+            }
+            if (userPhone != normPhone) {
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Nomor HP tidak cocok dengan ikatan 1:1 akun email.",
+                    errorCode = "DEVICE_MISMATCH"
+                )
+            }
+            if (!isTokenValidForEpoch(user.sessionToken, sessionToken, userPhone)) {
+                throw PrivateApiException(
+                    statusCode = 401,
+                    message = "Sesi telah berakhir atau nomor HP berubah. Silakan login ulang.",
+                    errorCode = "SESSION_REVOKED"
+                )
+            }
+            val device = dao.getCashierDeviceByPhone(normPhone)
+                ?: throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Nomor HP belum terdaftar atau sudah di-unbind Admin.",
+                    errorCode = "DEVICE_UNBOUND"
+                )
+            if (device.statusDevice.equals("BLOCKED", ignoreCase = true)) {
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Nomor HP diblokir oleh Admin.",
+                    errorCode = "DEVICE_BLOCKED"
+                )
+            }
+            if (!device.statusDevice.equals("ACTIVE", ignoreCase = true) ||
+                EmailNormalizer.normalizeStrict(device.boundEmail) != normEmail
+            ) {
+                throw PrivateApiException(
+                    statusCode = 403,
+                    message = "Ikatan nomor HP tidak aktif atau tidak cocok dengan email kasir.",
+                    errorCode = "DEVICE_MISMATCH"
+                )
+            }
+            dao.upsertCashierDevice(device.copy(lastSeen = System.currentTimeMillis()))
+        }
+    }
+
+    suspend fun logoutDeviceSession() = withContext(Dispatchers.IO) {
+        val currentSession = sessionPrefs.sessionFlow.first()
+        val authToken = sessionPrefs.getAuthToken()
+        val baseUrl = resolveConfiguredBaseUrl()
+        val clientKey = resolveConfiguredClientKey()
+        if (currentSession.isCloudDatabase && networkMonitor.isCurrentlyOnline() && authToken.isNotBlank()) {
+            PrivateApiClient.logoutDeviceSession(baseUrl, authToken, clientKey)
+        }
+        // Bebas Device: hanya hentikan token di perangkat ini tanpa mencabut sesi perangkat lain
+        val (boundEmail, boundPhone, boundLabel) = sessionPrefs.getDeviceBindingHeaders()
+        if (boundEmail.isNotBlank() && boundPhone.isNotBlank()) {
+            sessionPrefs.saveDeviceBindingContext(
+                cashierEmail = boundEmail,
+                devicePhone628 = boundPhone,
+                deviceLabel = boundLabel,
+                status = "BOUND_ACTIVE",
+                boundAtMs = 0L
+            )
+            appendLocalDeviceAuditLog(
+                eventType = "LOGOUT",
+                cashierEmail = boundEmail,
+                devicePhone = boundPhone,
+                actor = boundEmail,
+                status = "SUCCESS",
+                detail = "Kasir keluar pada perangkat ini (Bebas Device: ikatan 1 Email = 1 No HP tetap dipertahankan)."
+            )
+        }
+        sessionPrefs.saveAuthToken("")
+        cachedBindingHeaders = Triple(boundEmail, boundPhone, boundLabel)
+    }
+
+    suspend fun refreshAdminDeviceOverview(): Result<AdminDeviceOverviewResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val session = sessionPrefs.sessionFlow.first()
+            val authToken = sessionPrefs.getAuthToken()
+            if (session.isCloudDatabase && networkMonitor.isCurrentlyOnline() && authToken.isNotBlank()) {
+                val baseUrl = resolveConfiguredBaseUrl()
+                val clientKey = resolveConfiguredClientKey()
+                val overview = PrivateApiClient.fetchAdminDevicesAndLogs(baseUrl, authToken, clientKey)
+                dao.replaceAllCashierDevices(overview.devices.map { CashierDeviceEntity.fromDomain(it) })
+                if (overview.transferRequests.isNotEmpty()) {
+                    dao.insertDeviceTransferRequests(overview.transferRequests.map { DeviceTransferRequestEntity.fromDomain(it) })
+                }
+                if (overview.auditLogs.isNotEmpty()) {
+                    dao.insertDeviceAuditLogs(overview.auditLogs.map { CashierDeviceAuditLogEntity.fromDomain(it) })
+                }
+                overview
+            } else {
+                AdminDeviceOverviewResult(
+                    devices = dao.getCashierDevicesOnce().map { it.toDomain() },
+                    transferRequests = dao.getDeviceTransferRequestsOnce().map { it.toDomain() },
+                    auditLogs = dao.getDeviceAuditLogsOnce().map { it.toDomain() }
+                )
+            }
+        }
+    }
+
+    suspend fun unbindCashierDevice(
+        cashierEmail: String,
+        devicePhone: String,
+        actor: String = "Admin"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normEmail = EmailNormalizer.normalizeStrict(cashierEmail)
+            val normPhone = PhoneNormalizer.normalize628(devicePhone)
+            val session = sessionPrefs.sessionFlow.first()
+            val authToken = sessionPrefs.getAuthToken()
+            var serverMsg = ""
+            if (session.isCloudDatabase && networkMonitor.isCurrentlyOnline() && authToken.isNotBlank()) {
+                serverMsg = PrivateApiClient.adminUnbindDevice(
+                    baseUrl = resolveConfiguredBaseUrl(),
+                    authToken = authToken,
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    clientKey = resolveConfiguredClientKey()
+                )
+            }
+
+            val allUsers = dao.getUsersOnce()
+            val affectedUsers = allUsers.filter { u ->
+                (normEmail.isNotBlank() && EmailNormalizer.normalizeStrict(u.email) == normEmail) ||
+                    (normPhone.isNotBlank() && PhoneNormalizer.normalize628(u.activeDevicePhone) == normPhone)
+            }
+            affectedUsers.forEach { u ->
+                val nextEpoch = extractEpochFromStoredToken(u.sessionToken) + 1
+                dao.upsertUser(
+                    u.copy(
+                        noTelepon = "",
+                        activeDevicePhone = "",
+                        sessionToken = "REVOKED:$nextEpoch",
+                        pendingSync = isCloudSyncEnabled()
+                    )
+                )
+            }
+            val affectedDevice = when {
+                normPhone.isNotBlank() -> dao.getCashierDeviceByPhone(normPhone)
+                normEmail.isNotBlank() -> dao.getCashierDeviceByEmail(normEmail)
+                else -> null
+            }
+            if (affectedDevice != null) {
+                dao.upsertCashierDevice(
+                    affectedDevice.copy(
+                        statusDevice = "UNBOUND",
+                        boundEmail = "",
+                        lastSeen = System.currentTimeMillis()
+                    )
+                )
+            }
+            val (curEmail, curPhone, _) = sessionPrefs.getDeviceBindingHeaders()
+            if ((normEmail.isNotBlank() && curEmail == normEmail) || (normPhone.isNotBlank() && curPhone == normPhone)) {
+                sessionPrefs.clearDeviceBindingContext()
+                cachedBindingHeaders = Triple("", "", "")
+            }
+            appendLocalDeviceAuditLog(
+                eventType = "ADMIN_UNBIND",
+                cashierEmail = normEmail.ifBlank { affectedDevice?.boundEmail.orEmpty() },
+                devicePhone = normPhone.ifBlank { affectedDevice?.devicePhone.orEmpty() },
+                actor = actor,
+                status = "SUCCESS",
+                detail = "Admin melepas ikatan nomor HP (unbind) dan mencabut semua sesi."
+            )
+            serverMsg.ifBlank { "Ikatan nomor HP berhasil dilepas." }
+        }
+    }
+
+    suspend fun transferCashierDevice(
+        cashierEmail: String,
+        newDevicePhone: String,
+        newDeviceLabel: String = "Bebas Device",
+        actor: String = "Admin",
+        otpCode: String = ""
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normEmail = EmailNormalizer.normalizeStrict(cashierEmail)
+            if (normEmail.isBlank()) throw IllegalArgumentException("Email kasir wajib valid.")
+            val normNewPhone = PhoneNormalizer.normalize628(newDevicePhone)
+            if (normNewPhone.isBlank()) throw IllegalArgumentException("Nomor HP baru wajib valid (08... / 628...).")
+            val cleanLabel = newDeviceLabel.trim().ifBlank { "Bebas Device" }
+            val cleanOtp = otpCode.filter(Char::isDigit).take(6)
+
+            val targetUser = dao.getUsersOnce().firstOrNull {
+                EmailNormalizer.normalizeStrict(it.email) == normEmail
+            }
+            val oldPhone = targetUser?.activeDevicePhone?.let { PhoneNormalizer.normalize628(it) }.orEmpty()
+                .ifBlank { targetUser?.noTelepon?.let { PhoneNormalizer.normalize628(it) }.orEmpty() }
+                .ifBlank { dao.getCashierDeviceByEmail(normEmail)?.devicePhone.orEmpty() }
+
+            if (oldPhone.isNotBlank() && oldPhone != normNewPhone) {
+                if (cleanOtp.length != 6) {
+                    throw PrivateApiException(
+                        statusCode = 422,
+                        message = "Mengganti nomor HP ($oldPhone -> $normNewPhone) wajib verifikasi kode OTP 6 digit dari email $normEmail.",
+                        errorCode = "EMAIL_OTP_REQUIRED"
+                    )
+                }
+                verifyPhoneChangeOtpAndApply(
+                    email = normEmail,
+                    newPhone = normNewPhone,
+                    otpCode = cleanOtp,
+                    deviceLabel = cleanLabel,
+                    actor = actor
+                ).getOrThrow()
+                return@runCatching "Nomor HP kasir berhasil diganti ke $normNewPhone dengan OTP email."
+            }
+
+            val session = sessionPrefs.sessionFlow.first()
+            val authToken = sessionPrefs.getAuthToken()
+            var serverMsg = ""
+            if (session.isCloudDatabase && networkMonitor.isCurrentlyOnline() && authToken.isNotBlank()) {
+                serverMsg = PrivateApiClient.adminTransferDevice(
+                    baseUrl = resolveConfiguredBaseUrl(),
+                    authToken = authToken,
+                    cashierEmail = normEmail,
+                    newDevicePhone = normNewPhone,
+                    newDeviceLabel = cleanLabel,
+                    otpCode = cleanOtp,
+                    clientKey = resolveConfiguredClientKey()
+                )
+            } else {
+                val deviceInUse = dao.getCashierDeviceByPhone(normNewPhone)
+                if (deviceInUse != null &&
+                    deviceInUse.statusDevice.equals("ACTIVE", ignoreCase = true) &&
+                    deviceInUse.boundEmail.isNotBlank() &&
+                    !deviceInUse.boundEmail.equals(normEmail, ignoreCase = true)
+                ) {
+                    throw PrivateApiException(
+                        statusCode = 409,
+                        message = "Nomor HP tujuan ($normNewPhone) masih terikat ke ${deviceInUse.boundEmail}.",
+                        errorCode = "DEVICE_BOUND_TO_OTHER_EMAIL"
+                    )
+                }
+            }
+
+            val nowMs = System.currentTimeMillis()
+            dao.upsertCashierDevice(
+                CashierDeviceEntity(
+                    devicePhone = normNewPhone,
+                    deviceLabel = cleanLabel,
+                    statusDevice = "ACTIVE",
+                    boundEmail = normEmail,
+                    boundAt = nowMs,
+                    lastSeen = nowMs
+                )
+            )
+            if (targetUser != null) {
+                val nextEpoch = extractEpochFromStoredToken(targetUser.sessionToken) + 1
+                dao.upsertUser(
+                    targetUser.copy(
+                        noTelepon = normNewPhone,
+                        activeDevicePhone = normNewPhone,
+                        sessionToken = buildActiveEpochKey(nextEpoch, normNewPhone),
+                        pendingSync = isCloudSyncEnabled()
+                    )
+                )
+            }
+            dao.getDeviceTransferRequestsOnce()
+                .filter { it.cashierEmail.equals(normEmail, true) && it.status == "PENDING" }
+                .forEach { req ->
+                    dao.upsertDeviceTransferRequest(
+                        req.copy(status = "APPROVED", reviewedBy = actor, reviewedAt = nowMs)
+                    )
+                }
+
+            val (curEmail, _, _) = sessionPrefs.getDeviceBindingHeaders()
+            if (curEmail == normEmail) {
+                sessionPrefs.saveDeviceBindingContext(
+                    cashierEmail = normEmail,
+                    devicePhone628 = normNewPhone,
+                    deviceLabel = cleanLabel,
+                    status = "BOUND_ACTIVE",
+                    boundAtMs = nowMs
+                )
+                cachedBindingHeaders = Triple(normEmail, normNewPhone, cleanLabel)
+            }
+
+            appendLocalDeviceAuditLog(
+                eventType = "ADMIN_TRANSFER",
+                cashierEmail = normEmail,
+                devicePhone = normNewPhone,
+                previousDevicePhone = oldPhone,
+                actor = actor,
+                status = "SUCCESS",
+                detail = "Nomor HP awal $normEmail diikat ke $normNewPhone."
+            )
+            serverMsg.ifBlank { "Nomor HP kasir berhasil diperbarui ke $normNewPhone." }
+        }
+    }
+
+    suspend fun setCashierOrDeviceBlocked(
+        cashierEmail: String,
+        devicePhone: String,
+        blocked: Boolean,
+        actor: String = "Admin"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normEmail = EmailNormalizer.normalizeStrict(cashierEmail)
+            val normPhone = PhoneNormalizer.normalize628(devicePhone)
+            val session = sessionPrefs.sessionFlow.first()
+            val authToken = sessionPrefs.getAuthToken()
+            var serverMsg = ""
+            if (session.isCloudDatabase && networkMonitor.isCurrentlyOnline() && authToken.isNotBlank()) {
+                serverMsg = PrivateApiClient.adminBlockDeviceOrAccount(
+                    baseUrl = resolveConfiguredBaseUrl(),
+                    authToken = authToken,
+                    cashierEmail = normEmail,
+                    devicePhone = normPhone,
+                    blocked = blocked,
+                    clientKey = resolveConfiguredClientKey()
+                )
+            }
+            if (normEmail.isNotBlank()) {
+                dao.getUsersOnce()
+                    .filter { EmailNormalizer.normalizeStrict(it.email) == normEmail }
+                    .forEach { u ->
+                        val nextEpoch = extractEpochFromStoredToken(u.sessionToken) + 1
+                        dao.upsertUser(
+                            u.copy(
+                                statusAkun = if (blocked) "BLOCKED" else "ACTIVE",
+                                sessionToken = if (blocked) "REVOKED:$nextEpoch" else buildActiveEpochKey(
+                                    nextEpoch,
+                                    PhoneNormalizer.normalize628(u.activeDevicePhone).ifBlank { PhoneNormalizer.normalize628(u.noTelepon) }
+                                ),
+                                pendingSync = isCloudSyncEnabled()
+                            )
+                        )
+                    }
+            }
+            if (normPhone.isNotBlank()) {
+                dao.getCashierDeviceByPhone(normPhone)?.let { dev ->
+                    dao.upsertCashierDevice(
+                        dev.copy(
+                            statusDevice = if (blocked) "BLOCKED" else if (dev.boundEmail.isNotBlank()) "ACTIVE" else "UNBOUND",
+                            lastSeen = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+            appendLocalDeviceAuditLog(
+                eventType = if (blocked) "ADMIN_BLOCK" else "ADMIN_UNBLOCK",
+                cashierEmail = normEmail,
+                devicePhone = normPhone,
+                actor = actor,
+                status = if (blocked) "WARNING" else "SUCCESS",
+                detail = if (blocked) "Akun/nomor HP diblokir oleh Admin." else "Blokir akun/nomor HP dicabut Admin."
+            )
+            serverMsg.ifBlank { if (blocked) "Akun & nomor HP berhasil diblokir." else "Blokir berhasil dibuka." }
+        }
+    }
+
+    suspend fun requestPhoneChangeOtp(
+        email: String,
+        newPhone: String,
+        reason: String = "Ganti nomor HP akun",
+        deviceLabel: String = "Bebas Device"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normEmail = EmailNormalizer.normalizeStrict(email)
+            if (normEmail.isBlank()) throw IllegalArgumentException("Email akun wajib valid.")
+            val normPhone = PhoneNormalizer.normalize628(newPhone)
+            if (normPhone.isBlank()) throw IllegalArgumentException("Nomor HP baru wajib valid (08... / 628...).")
+            val cleanLabel = deviceLabel.trim().ifBlank { "Bebas Device" }
+            val cleanReason = reason.trim().ifBlank { "Ganti nomor HP via OTP email" }
+
+            val allUsers = dao.getUsersOnce()
+            val targetUser = allUsers.firstOrNull { EmailNormalizer.normalizeStrict(it.email) == normEmail }
+            if (targetUser != null) {
+                if (!targetUser.statusAkun.equals("ACTIVE", ignoreCase = true)) {
+                    throw PrivateApiException(403, "Akun sedang diblokir oleh Admin.", errorCode = "ACCOUNT_BLOCKED")
+                }
+                val currentPhone = PhoneNormalizer.normalize628(targetUser.activeDevicePhone)
+                    .ifBlank { PhoneNormalizer.normalize628(targetUser.noTelepon) }
+                if (currentPhone.isNotBlank() && currentPhone == normPhone) {
+                    throw PrivateApiException(422, "Nomor HP baru sama dengan nomor HP yang sudah terikat saat ini.", errorCode = "SAME_PHONE")
+                }
+            }
+            val phoneConflictUser = allUsers.firstOrNull {
+                EmailNormalizer.normalizeStrict(it.email) != normEmail && (
+                    PhoneNormalizer.normalize628(it.activeDevicePhone) == normPhone ||
+                        PhoneNormalizer.normalize628(it.noTelepon) == normPhone
+                    )
+            }
+            val existingDev = dao.getCashierDeviceByPhone(normPhone)
+            val deviceConflict = existingDev != null &&
+                existingDev.statusDevice.equals("ACTIVE", ignoreCase = true) &&
+                existingDev.boundEmail.isNotBlank() &&
+                !existingDev.boundEmail.equals(normEmail, ignoreCase = true)
+            if (phoneConflictUser != null || deviceConflict) {
+                throw PrivateApiException(
+                    statusCode = 409,
+                    message = "Nomor HP tujuan ($normPhone) sudah dipakai akun email lain.",
+                    errorCode = "DEVICE_BOUND_TO_OTHER_EMAIL"
+                )
+            }
+
+            val session = sessionPrefs.sessionFlow.first()
+            val authToken = sessionPrefs.getAuthToken()
+            var serverMsg = ""
+            if (session.isCloudDatabase && networkMonitor.isCurrentlyOnline()) {
+                serverMsg = PrivateApiClient.requestPhoneChangeOtp(
+                    baseUrl = resolveConfiguredBaseUrl(),
+                    email = normEmail,
+                    newPhone = normPhone,
+                    reason = cleanReason,
+                    deviceLabel = cleanLabel,
+                    authToken = authToken,
+                    clientKey = resolveConfiguredClientKey()
+                )
+            } else {
+                val otp = (100000 + java.security.SecureRandom().nextInt(900000)).toString()
+                val nowMs = System.currentTimeMillis()
+                sessionPrefs.savePendingPhoneChangeOtp(
+                    email = normEmail,
+                    newPhone628 = normPhone,
+                    otpCode = otp,
+                    expiresAtMs = nowMs + 10L * 60L * 1000L
+                )
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val oldPhone = targetUser?.let {
+                PhoneNormalizer.normalize628(it.activeDevicePhone).ifBlank { PhoneNormalizer.normalize628(it.noTelepon) }
+            }.orEmpty()
+            dao.upsertDeviceTransferRequest(
+                DeviceTransferRequestEntity(
+                    id = Formatters.generateId("DTR"),
+                    cashierEmail = normEmail,
+                    oldDevicePhone = oldPhone,
+                    requestedDevicePhone = normPhone,
+                    deviceLabel = cleanLabel,
+                    reason = cleanReason,
+                    status = "PENDING",
+                    createdAtMs = nowMs
+                )
+            )
+            appendLocalDeviceAuditLog(
+                eventType = "PHONE_CHANGE_OTP_SENT",
+                cashierEmail = normEmail,
+                devicePhone = normPhone,
+                previousDevicePhone = oldPhone,
+                actor = normEmail,
+                status = "INFO",
+                detail = "Kode OTP ganti nomor HP dikirim ke email $normEmail: $cleanReason"
+            )
+            serverMsg.ifBlank {
+                "Kode OTP 6 digit telah dikirim ke email $normEmail (berlaku 10 menit). Periksa Kotak Masuk (Inbox) atau folder Spam."
+            }
+        }
+    }
+
+    suspend fun verifyPhoneChangeOtpAndApply(
+        email: String,
+        newPhone: String,
+        otpCode: String,
+        deviceLabel: String = "Bebas Device",
+        actor: String = "OTP_EMAIL"
+    ): Result<AuthApiResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normEmail = EmailNormalizer.normalizeStrict(email)
+            if (normEmail.isBlank()) throw IllegalArgumentException("Email akun wajib valid.")
+            val normNewPhone = PhoneNormalizer.normalize628(newPhone)
+            if (normNewPhone.isBlank()) throw IllegalArgumentException("Nomor HP baru wajib valid (08... / 628...).")
+            val cleanOtp = otpCode.filter(Char::isDigit).take(6)
+            if (cleanOtp.length != 6) {
+                throw PrivateApiException(422, "Masukkan 6 digit kode OTP dari email Anda.", errorCode = "EMAIL_OTP_REQUIRED")
+            }
+            val cleanLabel = deviceLabel.trim().ifBlank { "Bebas Device" }
+
+            val session = sessionPrefs.sessionFlow.first()
+            val authToken = sessionPrefs.getAuthToken()
+            val baseUrl = resolveConfiguredBaseUrl()
+            val clientKey = resolveConfiguredClientKey()
+            val useCloud = session.isCloudDatabase && networkMonitor.isCurrentlyOnline()
+
+            val nowMs = System.currentTimeMillis()
+            val allUsers = dao.getUsersOnce()
+            val targetUser = allUsers.firstOrNull { EmailNormalizer.normalizeStrict(it.email) == normEmail }
+
+            val phoneConflictUser = allUsers.firstOrNull {
+                EmailNormalizer.normalizeStrict(it.email) != normEmail && (
+                    PhoneNormalizer.normalize628(it.activeDevicePhone) == normNewPhone ||
+                        PhoneNormalizer.normalize628(it.noTelepon) == normNewPhone
+                    )
+            }
+            val existingDev = dao.getCashierDeviceByPhone(normNewPhone)
+            val deviceConflict = existingDev != null &&
+                existingDev.statusDevice.equals("ACTIVE", ignoreCase = true) &&
+                existingDev.boundEmail.isNotBlank() &&
+                !existingDev.boundEmail.equals(normEmail, ignoreCase = true)
+            if (phoneConflictUser != null || deviceConflict) {
+                throw PrivateApiException(
+                    statusCode = 409,
+                    message = "Nomor HP tujuan ($normNewPhone) sudah dipakai akun email lain.",
+                    errorCode = "DEVICE_BOUND_TO_OTHER_EMAIL"
+                )
+            }
+
+            if (useCloud) {
+                val apiRes = PrivateApiClient.verifyPhoneChangeOtp(
+                    baseUrl = baseUrl,
+                    email = normEmail,
+                    newPhone = normNewPhone,
+                    otpCode = cleanOtp,
+                    deviceLabel = cleanLabel,
+                    authToken = authToken,
+                    clientKey = clientKey
+                )
+                val oldPhone = targetUser?.let {
+                    PhoneNormalizer.normalize628(it.activeDevicePhone).ifBlank { PhoneNormalizer.normalize628(it.noTelepon) }
+                }.orEmpty().ifBlank { dao.getCashierDeviceByEmail(normEmail)?.devicePhone.orEmpty() }
+                if (oldPhone.isNotBlank() && oldPhone != normNewPhone) {
+                    dao.getCashierDeviceByPhone(oldPhone)?.let { oldDev ->
+                        dao.upsertCashierDevice(
+                            oldDev.copy(statusDevice = "UNBOUND", boundEmail = "", lastSeen = nowMs)
+                        )
+                    }
+                }
+                if (session.loggedInUserId == apiRes.user.id || session.loggedInUserId == targetUser?.id) {
+                    persistServerAuthSession(
+                        baseUrl = baseUrl,
+                        clientKey = clientKey,
+                        authRes = apiRes,
+                        syncUsers = true,
+                        explicitDevicePhone = normNewPhone,
+                        explicitDeviceLabel = cleanLabel
+                    )
+                } else {
+                    dao.upsertCashierDevice(
+                        CashierDeviceEntity(
+                            devicePhone = normNewPhone,
+                            deviceLabel = cleanLabel,
+                            statusDevice = "ACTIVE",
+                            boundEmail = normEmail,
+                            boundAt = nowMs,
+                            lastSeen = nowMs
+                        )
+                    )
+                    dao.upsertUser(
+                        UserEntity.fromDomain(
+                            apiRes.user.copy(
+                                noTelepon = normNewPhone,
+                                activeDevicePhone = normNewPhone,
+                                sessionToken = "REVOKED:${extractEpochFromStoredToken(targetUser?.sessionToken.orEmpty()) + 1}"
+                            ),
+                            pendingSync = false
+                        )
+                    )
+                }
+                val isTargetOwner = targetUser?.role?.equals("Owner", ignoreCase = true) == true ||
+                    targetUser?.role?.equals("Admin", ignoreCase = true) == true
+                if (apiRes.user.isOwner || isTargetOwner) {
+                    val coin08 = PhoneNormalizer.normalize08OrNull(normNewPhone).orEmpty()
+                    if (coin08.isNotBlank()) sessionPrefs.saveCoinWaPhone(coin08)
+                }
+                dao.getDeviceTransferRequestsOnce()
+                    .filter { it.cashierEmail.equals(normEmail, true) && it.status == "PENDING" }
+                    .forEach { req ->
+                        dao.upsertDeviceTransferRequest(
+                            req.copy(status = "APPROVED", reviewedBy = actor, reviewedAt = nowMs)
+                        )
+                    }
+                appendLocalDeviceAuditLog(
+                    eventType = "OTP_PHONE_CHANGE",
+                    cashierEmail = normEmail,
+                    devicePhone = normNewPhone,
+                    previousDevicePhone = oldPhone,
+                    actor = actor,
+                    status = "SUCCESS",
+                    detail = "Nomor HP akun $normEmail berhasil diganti dari '$oldPhone' ke '$normNewPhone' via OTP email."
+                )
+                return@runCatching apiRes
+            }
+
+            // Offline / Local enforcement: consume 6-digit OTP stored for (normEmail, normNewPhone)
+            sessionPrefs.consumeValidPhoneChangeOtp(
+                email = normEmail,
+                newPhone628 = normNewPhone,
+                otpCode = cleanOtp,
+                nowMs = nowMs
+            ).getOrThrow()
+
+            val localUser = targetUser
+                ?: throw PrivateApiException(404, "Akun dengan email $normEmail tidak ditemukan.", errorCode = "USER_NOT_FOUND")
+            if (!localUser.statusAkun.equals("ACTIVE", ignoreCase = true)) {
+                throw PrivateApiException(403, "Akun sedang diblokir oleh Admin.", errorCode = "ACCOUNT_BLOCKED")
+            }
+
+            val oldPhone = PhoneNormalizer.normalize628(localUser.activeDevicePhone)
+                .ifBlank { PhoneNormalizer.normalize628(localUser.noTelepon) }
+                .ifBlank { dao.getCashierDeviceByEmail(normEmail)?.devicePhone.orEmpty() }
+
+            if (oldPhone.isNotBlank() && oldPhone != normNewPhone) {
+                dao.getCashierDeviceByPhone(oldPhone)?.let { oldDev ->
+                    dao.upsertCashierDevice(
+                        oldDev.copy(statusDevice = "UNBOUND", boundEmail = "", lastSeen = nowMs)
+                    )
+                }
+            }
+            val newDevice = CashierDeviceEntity(
+                devicePhone = normNewPhone,
+                deviceLabel = cleanLabel,
+                statusDevice = "ACTIVE",
+                boundEmail = normEmail,
+                boundAt = nowMs,
+                lastSeen = nowMs
+            )
+            dao.upsertCashierDevice(newDevice)
+
+            val nextEpoch = extractEpochFromStoredToken(localUser.sessionToken) + 1
+            val newEpochKey = buildActiveEpochKey(nextEpoch, normNewPhone)
+            val freshToken = issueMultiDeviceToken(nextEpoch, normNewPhone)
+            val updatedUser = localUser.copy(
+                noTelepon = normNewPhone,
+                activeDevicePhone = normNewPhone,
+                sessionToken = newEpochKey,
+                pendingSync = isCloudSyncEnabled()
+            )
+            dao.upsertUser(updatedUser)
+
+            val isOwnerAcc = updatedUser.role.equals("Owner", ignoreCase = true) ||
+                updatedUser.role.equals("Admin", ignoreCase = true)
+            var updatedStoreDomain: StoreSettings? = null
+            if (isOwnerAcc) {
+                val phone08 = PhoneNormalizer.normalize08OrNull(normNewPhone).orEmpty()
+                val existingStore = dao.getStoreSettingsOnce()
+                if (existingStore != null && phone08.isNotBlank()) {
+                    val savedStore = existingStore.copy(noTelepon = phone08, pendingSync = isCloudSyncEnabled())
+                    dao.upsertStoreSettings(savedStore)
+                    sessionPrefs.saveStoreProfileBackup(
+                        savedStore.namaWarung,
+                        savedStore.alamat,
+                        savedStore.noTelepon,
+                        savedStore.catatanStruk,
+                        savedStore.logoUrl
+                    )
+                    updatedStoreDomain = savedStore.toDomain(
+                        sessionPrefs.printerConfigFlow.first().third,
+                        sessionPrefs.printerConfigFlow.first().first,
+                        sessionPrefs.printerConfigFlow.first().second
+                    )
+                }
+                if (phone08.isNotBlank()) sessionPrefs.saveCoinWaPhone(phone08)
+            }
+
+            dao.getDeviceTransferRequestsOnce()
+                .filter { it.cashierEmail.equals(normEmail, true) && it.status == "PENDING" }
+                .forEach { req ->
+                    dao.upsertDeviceTransferRequest(
+                        req.copy(status = "APPROVED", reviewedBy = actor, reviewedAt = nowMs)
+                    )
+                }
+
+            val isSelfLoggedIn = session.loggedInUserId == updatedUser.id
+            if (isSelfLoggedIn) {
+                sessionPrefs.saveAuthToken(freshToken)
+                sessionPrefs.saveDeviceBindingContext(
+                    cashierEmail = normEmail,
+                    devicePhone628 = normNewPhone,
+                    deviceLabel = cleanLabel,
+                    status = "BOUND_ACTIVE",
+                    boundAtMs = nowMs
+                )
+                cachedBindingHeaders = Triple(normEmail, normNewPhone, cleanLabel)
+            } else {
+                val (curEmail, _, _) = sessionPrefs.getDeviceBindingHeaders()
+                if (curEmail == normEmail) {
+                    sessionPrefs.saveDeviceBindingContext(
+                        cashierEmail = normEmail,
+                        devicePhone628 = normNewPhone,
+                        deviceLabel = cleanLabel,
+                        status = "SESSION_REVOKED",
+                        boundAtMs = nowMs
+                    )
+                    cachedBindingHeaders = Triple(normEmail, normNewPhone, cleanLabel)
+                }
+            }
+
+            appendLocalDeviceAuditLog(
+                eventType = "OTP_PHONE_CHANGE",
+                cashierEmail = normEmail,
+                devicePhone = normNewPhone,
+                previousDevicePhone = oldPhone,
+                actor = actor,
+                status = "SUCCESS",
+                detail = "Nomor HP akun $normEmail diganti dari '$oldPhone' ke '$normNewPhone' dengan verifikasi OTP email."
+            )
+
+            AuthApiResult(
+                token = freshToken,
+                user = updatedUser.toDomain().copy(sessionToken = freshToken),
+                storeSettings = updatedStoreDomain,
+                coinPhone = PhoneNormalizer.normalize08OrNull(normNewPhone).orEmpty(),
+                message = "Nomor HP berhasil diganti ke $normNewPhone.",
+                bindingStatus = "BOUND_ACTIVE",
+                deviceRecord = newDevice.toDomain()
+            )
+        }
+    }
+
+    suspend fun requestDeviceTransfer(
+        cashierEmail: String,
+        requestedDevicePhone: String,
+        deviceLabel: String = "Bebas Device",
+        reason: String = "Ganti nomor HP via OTP email",
+        sendOtp: Boolean = true
+    ): Result<String> = requestPhoneChangeOtp(
+        email = cashierEmail,
+        newPhone = requestedDevicePhone,
+        reason = reason,
+        deviceLabel = deviceLabel
+    )
+
+    suspend fun verifyDeviceTransferOtp(
+        cashierEmail: String,
+        newDevicePhone: String,
+        deviceLabel: String = "Bebas Device",
+        otpCode: String
+    ): Result<String> = verifyPhoneChangeOtpAndApply(
+        email = cashierEmail,
+        newPhone = newDevicePhone,
+        otpCode = otpCode,
+        deviceLabel = deviceLabel,
+        actor = "OTP:${EmailNormalizer.normalizeStrict(cashierEmail)}"
+    ).map { it.message.ifBlank { "Nomor HP berhasil diganti ke ${PhoneNormalizer.normalize628(newDevicePhone)}." } }
+
+    private suspend fun appendLocalDeviceAuditLog(
+        eventType: String,
+        cashierEmail: String = "",
+        devicePhone: String = "",
+        previousDevicePhone: String = "",
+        actor: String = "",
+        status: String = "INFO",
+        detail: String = ""
+    ) {
+        runCatching {
+            dao.insertDeviceAuditLog(
+                CashierDeviceAuditLogEntity(
+                    id = Formatters.generateId("AUD"),
+                    eventType = eventType,
+                    cashierEmail = cashierEmail,
+                    devicePhone = devicePhone,
+                    previousDevicePhone = previousDevicePhone,
+                    actor = actor,
+                    status = status,
+                    detail = detail,
+                    createdAtMs = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private fun maskPhoneForDisplay(phone: String): String {
+        val clean = phone.filter(Char::isDigit)
+        if (clean.length <= 6) return clean
+        return clean.take(5) + "****" + clean.takeLast(3)
+    }
+
     private suspend fun persistServerAuthSession(
         baseUrl: String,
         clientKey: String,
         authRes: AuthApiResult,
-        syncUsers: Boolean
+        syncUsers: Boolean,
+        explicitDevicePhone: String = "",
+        explicitDeviceLabel: String = ""
     ) {
         sessionPrefs.saveServerConfig(baseUrl, clientKey)
         if (authRes.token.isNotBlank()) {
             sessionPrefs.saveAuthToken(authRes.token)
+        }
+        val normEmail = EmailNormalizer.normalizeStrict(authRes.user.email)
+            .ifBlank { authRes.user.email.trim().lowercase() }
+        val resolvedPhone = PhoneNormalizer.normalize628(explicitDevicePhone)
+            .ifBlank { PhoneNormalizer.normalize628(authRes.user.activeDevicePhone) }
+            .ifBlank { PhoneNormalizer.normalize628(authRes.deviceRecord?.devicePhone.orEmpty()) }
+        val resolvedLabel = explicitDeviceLabel.trim()
+            .ifBlank { authRes.deviceRecord?.deviceLabel.orEmpty() }
+            .ifBlank { "Perangkat Kasir" }
+        val resolvedBindState = authRes.bindingStatus.ifBlank {
+            if (resolvedPhone.isNotBlank() && normEmail.isNotBlank()) "BOUND_ACTIVE" else ""
+        }
+        if (normEmail.isNotBlank() && resolvedPhone.isNotBlank()) {
+            val boundAt = authRes.deviceRecord?.boundAt?.takeIf { it > 0L } ?: System.currentTimeMillis()
+            sessionPrefs.saveDeviceBindingContext(
+                cashierEmail = normEmail,
+                devicePhone628 = resolvedPhone,
+                deviceLabel = resolvedLabel,
+                status = resolvedBindState.ifBlank { "BOUND_ACTIVE" },
+                boundAtMs = boundAt
+            )
+            cachedBindingHeaders = Triple(normEmail, resolvedPhone, resolvedLabel)
+            dao.upsertCashierDevice(
+                CashierDeviceEntity(
+                    devicePhone = resolvedPhone,
+                    deviceLabel = resolvedLabel,
+                    statusDevice = authRes.deviceRecord?.statusDevice?.ifBlank { "ACTIVE" } ?: "ACTIVE",
+                    boundEmail = normEmail,
+                    boundAt = boundAt,
+                    lastSeen = System.currentTimeMillis()
+                )
+            )
+            appendLocalDeviceAuditLog(
+                eventType = if (resolvedBindState == "NEWLY_BOUND") "BIND_CREATED" else "LOGIN_SUCCESS",
+                cashierEmail = normEmail,
+                devicePhone = resolvedPhone,
+                actor = normEmail,
+                status = "SUCCESS",
+                detail = authRes.message.ifBlank { "Login & verifikasi perangkat 1:1 berhasil." }
+            )
         }
         sessionPrefs.saveDatabaseConnection(
             connectionLabel = authRes.user.email.ifBlank { authRes.user.username.ifBlank { "owner@kasirku.app" } },
@@ -419,7 +1656,10 @@ class KasirRepository(
         )
         sessionPrefs.touchActivityAt()
         val mergedUser = authRes.user.copy(
-            password = authRes.user.password.ifBlank { "" }
+            email = normEmail.ifBlank { authRes.user.email },
+            password = authRes.user.password.ifBlank { "" },
+            activeDevicePhone = resolvedPhone.ifBlank { authRes.user.activeDevicePhone },
+            sessionToken = authRes.token.ifBlank { authRes.user.sessionToken }
         )
         dao.upsertUser(UserEntity.fromDomain(mergedUser, pendingSync = false))
         authRes.storeSettings?.let { remoteStore ->
@@ -518,6 +1758,9 @@ class KasirRepository(
                 )
                 val authToken = sessionPrefs.getAuthToken()
                 val clientKey = resolveConfiguredClientKey()
+                if (cachedBindingHeaders.first.isBlank() && cachedBindingHeaders.second.isBlank()) {
+                    cachedBindingHeaders = sessionPrefs.getDeviceBindingHeaders()
+                }
                 CloudSyncBridge.syncUsersOnly(dao, sessionPrefs, url, authToken, clientKey)
                 Unit
             }
@@ -590,6 +1833,9 @@ class KasirRepository(
                 )
                 val authToken = sessionPrefs.getAuthToken()
                 val clientKey = resolveConfiguredClientKey()
+                if (cachedBindingHeaders.first.isBlank() && cachedBindingHeaders.second.isBlank()) {
+                    cachedBindingHeaders = sessionPrefs.getDeviceBindingHeaders()
+                }
 
                 val res = try {
                     CloudSyncBridge.syncAllTables(
@@ -743,8 +1989,10 @@ class KasirRepository(
                     u.role.equals("Admin", ignoreCase = true)
                 )
             u.id != excludeUserId &&
-                !excludedByOwnerRole &&
-                PhoneNormalizer.normalize628(u.noTelepon) == normalized628
+                !excludedByOwnerRole && (
+                PhoneNormalizer.normalize628(u.noTelepon) == normalized628 ||
+                    PhoneNormalizer.normalize628(u.activeDevicePhone) == normalized628
+                )
         }
         if (duplicateInUsers) return@withContext true
         if (!excludeOwnerAccounts && excludeUserId != "USR-OWNER") {
@@ -767,11 +2015,34 @@ class KasirRepository(
         }
     }
 
+    suspend fun isEmailUsedByOtherAccount(
+        normalizedEmail: String,
+        excludeUserId: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (normalizedEmail.isBlank()) return@withContext false
+        dao.getUsersOnce().any { u ->
+            u.id != excludeUserId &&
+                EmailNormalizer.normalizeStrict(u.email) == normalizedEmail
+        }
+    }
+
     suspend fun upsertUser(user: UserAccount): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanUsername = user.username.trim()
             if (cleanUsername.isNotBlank() && isUsernameUsedByOtherAccount(cleanUsername, excludeUserId = user.id)) {
                 throw IllegalStateException("Username '$cleanUsername' sudah dipakai oleh akun lain. Silakan buat username lain.")
+            }
+            val normEmail = if (user.email.isNotBlank()) {
+                EmailNormalizer.normalizeStrict(user.email).also {
+                    if (it.isBlank()) {
+                        throw IllegalArgumentException("Format email kasir tidak valid (contoh: kasir@gmail.com).")
+                    }
+                    if (isEmailUsedByOtherAccount(normalizedEmail = it, excludeUserId = user.id)) {
+                        throw IllegalStateException("Email '$it' sudah dipakai oleh akun kasir lain.")
+                    }
+                }
+            } else {
+                ""
             }
             val norm628 = if (user.noTelepon.isNotBlank()) {
                 PhoneNormalizer.normalize628(user.noTelepon).also {
@@ -790,7 +2061,32 @@ class KasirRepository(
             } else {
                 ""
             }
-            val cleanUser = user.copy(username = cleanUsername, noTelepon = norm628)
+            val existing = dao.getUserById(user.id)
+            val existingBoundPhone = existing?.let {
+                PhoneNormalizer.normalize628(it.activeDevicePhone).ifBlank { PhoneNormalizer.normalize628(it.noTelepon) }
+            }.orEmpty()
+            val requestedBoundPhone = PhoneNormalizer.normalize628(user.activeDevicePhone).ifBlank { norm628 }
+            if (existing != null &&
+                existingBoundPhone.isNotBlank() &&
+                requestedBoundPhone.isNotBlank() &&
+                requestedBoundPhone != existingBoundPhone
+            ) {
+                throw PrivateApiException(
+                    statusCode = 422,
+                    message = "Mengganti nomor HP terdaftar ($existingBoundPhone -> $requestedBoundPhone) wajib verifikasi kode OTP dari email terlebih dahulu.",
+                    errorCode = "EMAIL_OTP_REQUIRED"
+                )
+            }
+            val resolvedActivePhone = PhoneNormalizer.normalize628(user.activeDevicePhone)
+                .ifBlank { existing?.activeDevicePhone.orEmpty() }
+            val cleanUser = user.copy(
+                username = cleanUsername,
+                email = normEmail,
+                noTelepon = norm628.ifBlank { existing?.noTelepon.orEmpty() },
+                statusAkun = user.statusAkun.ifBlank { existing?.statusAkun.orEmpty().ifBlank { "ACTIVE" } },
+                activeDevicePhone = resolvedActivePhone,
+                sessionToken = user.sessionToken.ifBlank { existing?.sessionToken.orEmpty() }
+            )
             val isCloud = isCloudSyncEnabled()
             if (cleanUser.isOwner) {
                 sessionPrefs.saveOwnerProfileBackup(cleanUser.nama, cleanUser.fotoUrl)
@@ -2078,6 +3374,7 @@ class KasirRepository(
         clearAllLocalTables()
         dao.clearStoreSettings()
         clearAllPendingDeletionFlags()
+        cachedBindingHeaders = Triple("", "", "")
         sessionPrefs.purgeAllAccountData()
     }
 
@@ -2090,6 +3387,9 @@ class KasirRepository(
         if (userId.isBlank()) {
             return@withContext StartupDestination.LOGIN
         }
+        if (cachedBindingHeaders.first.isBlank() && cachedBindingHeaders.second.isBlank()) {
+            cachedBindingHeaders = sessionPrefs.getDeviceBindingHeaders()
+        }
         var users = dao.getUsersOnce()
         if (users.isEmpty()) {
             ensureLocalOwnerUserIfEmpty("admin@kasirku.app")
@@ -2097,6 +3397,10 @@ class KasirRepository(
         }
         val matched = users.firstOrNull { it.id == userId }
         if (matched != null) {
+            if (!matched.statusAkun.equals("ACTIVE", ignoreCase = true)) {
+                sessionPrefs.setLoggedInUserId("", "")
+                return@withContext StartupDestination.LOGIN
+            }
             sessionPrefs.touchActivityAt()
             return@withContext if (matched.role.equals("Admin", ignoreCase = true) || matched.role.equals("Owner", ignoreCase = true)) {
                 StartupDestination.OWNER_MAIN
@@ -2174,6 +3478,7 @@ class KasirRepository(
             }
             clearAllLocalTables()
             clearAllPendingDeletionFlags()
+            cachedBindingHeaders = Triple("", "", "")
             sessionPrefs.disconnectDatabase()
         }
     }
@@ -2192,6 +3497,9 @@ class KasirRepository(
     }
 
     private suspend fun clearAllLocalTables() {
+        dao.clearDeviceAuditLogs()
+        dao.clearDeviceTransferRequests()
+        dao.clearCashierDevices()
         dao.clearSalesReturns()
         dao.clearPromoVouchers()
         dao.clearTransactions()

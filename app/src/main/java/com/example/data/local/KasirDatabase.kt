@@ -24,9 +24,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TutupKasirEntity::class,
         PromoVoucherEntity::class,
         SalesReturnEntity::class,
-        CustomItemHistoryEntity::class
+        CustomItemHistoryEntity::class,
+        CashierDeviceEntity::class,
+        DeviceTransferRequestEntity::class,
+        CashierDeviceAuditLogEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class KasirDatabase : RoomDatabase() {
@@ -504,6 +507,74 @@ abstract class KasirDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                ensureTableColumns(
+                    db,
+                    "users",
+                    listOf(
+                        "statusAkun" to "TEXT NOT NULL DEFAULT 'ACTIVE'",
+                        "activeDevicePhone" to "TEXT NOT NULL DEFAULT ''",
+                        "sessionToken" to "TEXT NOT NULL DEFAULT ''"
+                    )
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cashier_devices` (
+                        `devicePhone` TEXT NOT NULL,
+                        `deviceLabel` TEXT NOT NULL DEFAULT '',
+                        `statusDevice` TEXT NOT NULL DEFAULT 'ACTIVE',
+                        `boundEmail` TEXT NOT NULL DEFAULT '',
+                        `boundAt` INTEGER NOT NULL DEFAULT 0,
+                        `lastSeen` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`devicePhone`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cashier_devices_boundEmail` ON `cashier_devices` (`boundEmail`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `device_transfer_requests` (
+                        `id` TEXT NOT NULL,
+                        `cashierEmail` TEXT NOT NULL,
+                        `oldDevicePhone` TEXT NOT NULL DEFAULT '',
+                        `requestedDevicePhone` TEXT NOT NULL,
+                        `deviceLabel` TEXT NOT NULL DEFAULT '',
+                        `reason` TEXT NOT NULL DEFAULT '',
+                        `status` TEXT NOT NULL DEFAULT 'PENDING',
+                        `reviewedBy` TEXT NOT NULL DEFAULT '',
+                        `reviewedAt` INTEGER NOT NULL DEFAULT 0,
+                        `createdAtMs` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_device_transfer_requests_cashierEmail` ON `device_transfer_requests` (`cashierEmail`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_device_transfer_requests_status` ON `device_transfer_requests` (`status`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cashier_device_audit_logs` (
+                        `id` TEXT NOT NULL,
+                        `eventType` TEXT NOT NULL,
+                        `cashierEmail` TEXT NOT NULL DEFAULT '',
+                        `devicePhone` TEXT NOT NULL DEFAULT '',
+                        `previousDevicePhone` TEXT NOT NULL DEFAULT '',
+                        `actor` TEXT NOT NULL DEFAULT '',
+                        `status` TEXT NOT NULL DEFAULT 'INFO',
+                        `detail` TEXT NOT NULL DEFAULT '',
+                        `createdAtMs` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cashier_device_audit_logs_cashierEmail` ON `cashier_device_audit_logs` (`cashierEmail`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cashier_device_audit_logs_devicePhone` ON `cashier_device_audit_logs` (`devicePhone`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_cashier_device_audit_logs_createdAtMs` ON `cashier_device_audit_logs` (`createdAtMs`)")
+            }
+        }
+
         fun getInstance(context: Context): KasirDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -519,7 +590,8 @@ abstract class KasirDatabase : RoomDatabase() {
                     MIGRATION_6_7,
                     MIGRATION_7_8,
                     MIGRATION_8_9,
-                    MIGRATION_9_10
+                    MIGRATION_9_10,
+                    MIGRATION_10_11
                 ).build().also { INSTANCE = it }
             }
         }

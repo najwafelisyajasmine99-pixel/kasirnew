@@ -105,7 +105,11 @@ object CloudSyncBridge {
             val localById = dao.getUsersOnce().associateBy { it.id }
             val merged = cleaned.map { r ->
                 val local = localById[r.id]
-                if (local != null && local.pendingSync) local else r
+                when {
+                    local != null && local.pendingSync -> local
+                    local != null && local.sessionToken.isNotBlank() -> r.copy(sessionToken = local.sessionToken)
+                    else -> r
+                }
             }
             val remoteIds = merged.mapTo(HashSet()) { it.id }
             val localOnlyPending = localById.values.filter { it.pendingSync && it.id !in remoteIds }
@@ -464,9 +468,14 @@ object CloudSyncBridge {
         missingOptionalTables: MutableSet<String>
     ) {
         val delUsers = sessionPrefs.getPendingDeletedUsers()
+        val existingUsersById = dao.getUsersOnce().associateBy { it.id }
         val remoteUsers = PrivateApiClient.fetchTable(baseUrl, authToken, clientKey, "users")
             .map { jsonToUser(it) }
             .filter { it.id !in delUsers }
+            .map { remote ->
+                val localToken = existingUsersById[remote.id]?.sessionToken.orEmpty()
+                if (localToken.isNotBlank()) remote.copy(sessionToken = localToken) else remote
+            }
         if (remoteUsers.isNotEmpty()) {
             dao.replaceAllUsers(remoteUsers)
         }
@@ -688,10 +697,12 @@ object CloudSyncBridge {
         put("username", u.username)
         put("password", u.password)
         put("role", u.role)
-        put("email", u.email)
+        put("email", com.example.domain.model.EmailNormalizer.normalizeStrict(u.email).ifBlank { u.email.trim().lowercase() })
         put("foto_url", u.fotoUrl)
         put("no_telepon", u.noTelepon)
         put("token_kasir", u.tokenKasir)
+        put("status_akun", u.statusAkun.ifBlank { "ACTIVE" })
+        put("active_device_phone", u.activeDevicePhone)
     }
 
     private fun jsonToUser(j: JSONObject) = UserEntity(
@@ -700,10 +711,14 @@ object CloudSyncBridge {
         username = j.optString("username"),
         password = j.optString("password"),
         role = j.optString("role", "Kasir"),
-        email = j.optString("email"),
+        email = j.optString("email").trim().lowercase(),
         fotoUrl = j.optString("foto_url"),
         noTelepon = j.optString("no_telepon").ifBlank { j.optString("phone") },
         tokenKasir = j.optString("token_kasir"),
+        statusAkun = j.optString("status_akun").ifBlank { "ACTIVE" },
+        activeDevicePhone = j.optString("active_device_phone").let {
+            com.example.domain.model.PhoneNormalizer.normalize628(it).ifBlank { it }
+        },
         pendingSync = false
     )
 

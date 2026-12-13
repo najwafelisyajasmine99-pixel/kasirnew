@@ -90,9 +90,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.domain.model.CoinPackage
 import com.example.domain.model.DashboardQuickMenu
+import com.example.domain.model.isPromoBannerEligible
 import com.example.ui.components.CashFlowBottomSheet
 import com.example.ui.components.CoinLetterBadge
+import com.example.ui.components.CoinPromoPosterDialog
 import com.example.ui.components.HeaderCoinSummaryChip
 import com.example.ui.components.HeaderNotificationPopupDialog
 import com.example.ui.components.HeaderNotificationStrip
@@ -159,12 +162,46 @@ fun KasirMainScreen(
     var selectedPage by remember { mutableStateOf(KasirPage.DASHBOARD) }
     var isCheckoutOpen by remember { mutableStateOf(false) }
     var showTutupKasirDialog by remember { mutableStateOf(false) }
+    var activePromoDialogPackage by remember { mutableStateOf<CoinPackage?>(null) }
+    var sessionShownPromoIds by remember { mutableStateOf(emptySet<String>()) }
 
     LaunchedEffect(shouldAutoOpenPusatCoin) {
         if (shouldAutoOpenPusatCoin) {
             isCheckoutOpen = false
             selectedPage = KasirPage.PUSAT_COIN
             viewModel.consumeAutoOpenPusatCoin()
+        }
+    }
+
+    LaunchedEffect(
+        coinState.packages,
+        profileSetupCompleted,
+        currentUser,
+        lowCoinPopupNotification,
+        showTutupKasirDialog,
+        isCheckoutOpen,
+        selectedPage
+    ) {
+        val ownerSetupPending = !profileSetupCompleted && currentUser?.isOwner == true
+        if (ownerSetupPending || lowCoinPopupNotification != null || showTutupKasirDialog || activePromoDialogPackage != null) {
+            return@LaunchedEffect
+        }
+        if (isCheckoutOpen || selectedPage == KasirPage.PUSAT_COIN) {
+            return@LaunchedEffect
+        }
+        val now = System.currentTimeMillis()
+        val eligible = coinState.packages.filter { isPromoBannerEligible(it) }
+        for (pkg in eligible) {
+            if (pkg.id in sessionShownPromoIds) continue
+            val intervalMs = pkg.promoIntervalMinutes.coerceAtLeast(0) * 60_000L
+            val lastShown = viewModel.getPromoLastShownMs(pkg.id)
+            val shouldShow = if (intervalMs <= 0L) true else (lastShown <= 0L || (now - lastShown) >= intervalMs)
+            if (shouldShow) {
+                sessionShownPromoIds = sessionShownPromoIds + pkg.id
+                viewModel.markPromoShownNow(pkg.id)
+                activePromoDialogPackage = pkg
+                break
+            }
         }
     }
 
@@ -533,6 +570,20 @@ fun KasirMainScreen(
                 },
                 onDismiss = { viewModel.dismissLowCoinPopupNotification() }
             )
+        }
+        if (lowCoinPopupNotification == null && (profileSetupCompleted || currentUser?.isOwner != true)) {
+            activePromoDialogPackage?.let { promoPkg ->
+                CoinPromoPosterDialog(
+                    pkg = promoPkg,
+                    onClaimPromo = { pkg ->
+                        viewModel.selectPromoPackage(pkg.id)
+                        activePromoDialogPackage = null
+                        isCheckoutOpen = false
+                        selectedPage = KasirPage.PUSAT_COIN
+                    },
+                    onDismiss = { activePromoDialogPackage = null }
+                )
+            }
         }
     }
 

@@ -2745,4 +2745,364 @@ class ExampleRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun `device binding normal 1 to 1 auto binds normalizes email and phone and passes operational middleware`() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.KasirDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val prefs = com.example.data.local.SessionPreferences(context)
+        try {
+            prefs.purgeAllAccountData()
+            val dao = db.kasirDao()
+            val repo = com.example.data.remote.KasirRepository(
+                context = context,
+                dao = dao,
+                sessionPrefs = prefs,
+                networkMonitor = com.example.util.NetworkConnectivityMonitor(context)
+            )
+            repo.upsertUser(
+                UserAccount(
+                    id = "USR-KASIR-1",
+                    nama = "Kasir Pagi",
+                    username = "kasir_pagi",
+                    password = "pass123",
+                    role = "Kasir",
+                    email = "  Kasir.Pagi@Gmail.com ",
+                    noTelepon = "081234567890",
+                    tokenKasir = "KASIR-111111"
+                )
+            ).getOrThrow()
+
+            // Login 1: email & devicePhone normalized, unbound -> NEWLY_BOUND
+            val firstBind = repo.authenticateCashierDeviceLocal(
+                cashierEmail = " KASIR.PAGI@GMAIL.COM ",
+                username = "kasir_pagi",
+                password = "pass123",
+                tokenKasir = "kasir-111111",
+                devicePhone = "0812-3456-7890",
+                deviceLabel = "HP Kasir A"
+            ).getOrThrow()
+
+            assertEquals("NEWLY_BOUND", firstBind.bindingStatus)
+            assertEquals("kasir.pagi@gmail.com", firstBind.user.email)
+            assertEquals("6281234567890", firstBind.user.activeDevicePhone)
+            assertTrue(firstBind.token.isNotBlank())
+
+            // Operational middleware passes with matching email, phone, and sessionToken
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(
+                    userId = firstBind.user.id,
+                    cashierEmail = "kasir.pagi@gmail.com",
+                    devicePhone = "081234567890",
+                    sessionToken = firstBind.token
+                ).isSuccess
+            )
+
+            // Operational middleware rejects mismatched session token or phone
+            val wrongTokenErr = repo.validateOperationalDeviceSessionLocal(
+                userId = firstBind.user.id,
+                cashierEmail = "kasir.pagi@gmail.com",
+                devicePhone = "6281234567890",
+                sessionToken = "TOKEN-PALSU"
+            ).exceptionOrNull() as? com.example.data.remote.PrivateApiException
+            assertEquals("SESSION_REVOKED", wrongTokenErr?.errorCode)
+
+            // Login 2 from DIFFERENT device ("Tablet Kasir B") with SAME email & phone -> BOUND_MATCHED & Bebas Device (multi-device!)
+            val secondLogin = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "kasir.pagi@gmail.com",
+                username = "kasir_pagi",
+                password = "pass123",
+                tokenKasir = "KASIR-111111",
+                devicePhone = "6281234567890",
+                deviceLabel = "Tablet Kasir B"
+            ).getOrThrow()
+            assertEquals("BOUND_MATCHED", secondLogin.bindingStatus)
+            assertFalse(firstBind.token == secondLogin.token)
+
+            // Bebas Device: BOTH Device A and Device B stay active concurrently
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(
+                    userId = secondLogin.user.id,
+                    cashierEmail = "kasir.pagi@gmail.com",
+                    devicePhone = "6281234567890",
+                    sessionToken = firstBind.token
+                ).isSuccess
+            )
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(
+                    userId = secondLogin.user.id,
+                    cashierEmail = "kasir.pagi@gmail.com",
+                    devicePhone = "6281234567890",
+                    sessionToken = secondLogin.token
+                ).isSuccess
+            )
+        } finally {
+            prefs.purgeAllAccountData()
+            db.close()
+        }
+    }
+
+    @Test
+    fun `device binding conflict rejects email on other phone second email on bound phone and blocked state`() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.KasirDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val prefs = com.example.data.local.SessionPreferences(context)
+        try {
+            prefs.purgeAllAccountData()
+            val dao = db.kasirDao()
+            val repo = com.example.data.remote.KasirRepository(
+                context = context,
+                dao = dao,
+                sessionPrefs = prefs,
+                networkMonitor = com.example.util.NetworkConnectivityMonitor(context)
+            )
+            repo.upsertUser(
+                UserAccount(
+                    id = "USR-K1",
+                    nama = "Kasir Satu",
+                    username = "k1",
+                    password = "pw1",
+                    role = "Kasir",
+                    email = "kasir1@gmail.com",
+                    noTelepon = "628111111111",
+                    tokenKasir = "KASIR-100001"
+                )
+            ).getOrThrow()
+            repo.upsertUser(
+                UserAccount(
+                    id = "USR-K2",
+                    nama = "Kasir Dua",
+                    username = "k2",
+                    password = "pw2",
+                    role = "Kasir",
+                    email = "kasir2@gmail.com",
+                    noTelepon = "",
+                    tokenKasir = "KASIR-100002"
+                )
+            ).getOrThrow()
+
+            // Bind kasir1 -> 628111111111
+            repo.authenticateCashierDeviceLocal(
+                cashierEmail = "kasir1@gmail.com",
+                username = "k1",
+                password = "pw1",
+                tokenKasir = "KASIR-100001",
+                devicePhone = "08111111111"
+            ).getOrThrow()
+
+            // Conflict A: kasir1 tries to log in from DIFFERENT phone number (violates 1 Email = 1 No HP)
+            val emailConflictErr = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "kasir1@gmail.com",
+                username = "k1",
+                password = "pw1",
+                tokenKasir = "KASIR-100001",
+                devicePhone = "089999999999"
+            ).exceptionOrNull() as? com.example.data.remote.PrivateApiException
+            assertEquals(403, emailConflictErr?.statusCode)
+            assertEquals("EMAIL_BOUND_TO_OTHER_DEVICE", emailConflictErr?.errorCode)
+
+            // Conflict B: kasir2 tries to log in using kasir1's ALREADY BOUND phone
+            val phoneConflictErr = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "kasir2@gmail.com",
+                username = "k2",
+                password = "pw2",
+                tokenKasir = "KASIR-100002",
+                devicePhone = "628111111111"
+            ).exceptionOrNull() as? com.example.data.remote.PrivateApiException
+            assertEquals(409, phoneConflictErr?.statusCode)
+            assertEquals("DEVICE_BOUND_TO_OTHER_EMAIL", phoneConflictErr?.errorCode)
+
+            // Conflict C: Admin blocks kasir1 -> login rejected cleanly
+            repo.setCashierOrDeviceBlocked("kasir1@gmail.com", "628111111111", blocked = true, actor = "Admin").getOrThrow()
+            val blockedErr = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "kasir1@gmail.com",
+                username = "k1",
+                password = "pw1",
+                tokenKasir = "KASIR-100001",
+                devicePhone = "628111111111"
+            ).exceptionOrNull() as? com.example.data.remote.PrivateApiException
+            assertEquals("ACCOUNT_BLOCKED", blockedErr?.errorCode)
+
+            val auditEvents = dao.getDeviceAuditLogsOnce().map { it.eventType }
+            assertTrue(auditEvents.contains("LOGIN_DENIED_CONFLICT"))
+            assertTrue(auditEvents.contains("LOGIN_DENIED_DEVICE_CONFLICT"))
+            assertTrue(auditEvents.contains("ADMIN_BLOCK"))
+        } finally {
+            prefs.purgeAllAccountData()
+            db.close()
+        }
+    }
+
+    @Test
+    fun `phone change requires email otp revokes all prior multi device sessions and frees old phone`() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.KasirDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val prefs = com.example.data.local.SessionPreferences(context)
+        try {
+            prefs.purgeAllAccountData()
+            val dao = db.kasirDao()
+            val repo = com.example.data.remote.KasirRepository(
+                context = context,
+                dao = dao,
+                sessionPrefs = prefs,
+                networkMonitor = com.example.util.NetworkConnectivityMonitor(context)
+            )
+            repo.upsertUser(
+                UserAccount(
+                    id = "USR-TR-1",
+                    nama = "Kasir Transfer",
+                    username = "ktr1",
+                    password = "pw1",
+                    role = "Kasir",
+                    email = "transfer@gmail.com",
+                    noTelepon = "628123000111",
+                    tokenKasir = "KASIR-200001"
+                )
+            ).getOrThrow()
+            repo.upsertUser(
+                UserAccount(
+                    id = "USR-TR-2",
+                    nama = "Kasir Penerus",
+                    username = "ktr2",
+                    password = "pw2",
+                    role = "Kasir",
+                    email = "penerus@gmail.com",
+                    noTelepon = "",
+                    tokenKasir = "KASIR-200002"
+                )
+            ).getOrThrow()
+
+            // Log in from 2 physical devices simultaneously with same (email, phone)
+            val oldAuthA = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "transfer@gmail.com",
+                username = "ktr1",
+                password = "pw1",
+                tokenKasir = "KASIR-200001",
+                devicePhone = "08123000111",
+                deviceLabel = "HP A"
+            ).getOrThrow()
+            val oldAuthB = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "transfer@gmail.com",
+                username = "ktr1",
+                password = "pw1",
+                tokenKasir = "KASIR-200001",
+                devicePhone = "08123000111",
+                deviceLabel = "Tablet B"
+            ).getOrThrow()
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(oldAuthA.user.id, "transfer@gmail.com", "628123000111", oldAuthA.token).isSuccess
+            )
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(oldAuthB.user.id, "transfer@gmail.com", "628123000111", oldAuthB.token).isSuccess
+            )
+
+            // Replacing an already-bound phone without Email OTP MUST be rejected (422 EMAIL_OTP_REQUIRED)
+            val noOtpErr = repo.transferCashierDevice(
+                cashierEmail = "transfer@gmail.com",
+                newDevicePhone = "08123999888",
+                newDeviceLabel = "HP Baru",
+                actor = "Owner",
+                otpCode = ""
+            ).exceptionOrNull() as? com.example.data.remote.PrivateApiException
+            assertEquals(422, noOtpErr?.statusCode)
+            assertEquals("EMAIL_OTP_REQUIRED", noOtpErr?.errorCode)
+
+            val upsertErr = repo.upsertUser(
+                oldAuthA.user.copy(noTelepon = "628123999888", activeDevicePhone = "628123999888")
+            ).exceptionOrNull() as? com.example.data.remote.PrivateApiException
+            assertEquals(422, upsertErr?.statusCode)
+            assertEquals("EMAIL_OTP_REQUIRED", upsertErr?.errorCode)
+
+            // Request 6-digit OTP to registered Email
+            repo.requestPhoneChangeOtp(
+                email = "transfer@gmail.com",
+                newPhone = "08123999888",
+                reason = "Ganti nomor HP baru",
+                deviceLabel = "Bebas Device"
+            ).getOrThrow()
+            val pendingOtp = prefs.getPendingPhoneChangeOtp()
+            assertEquals("transfer@gmail.com", pendingOtp?.email)
+            assertEquals("628123999888", pendingOtp?.targetPhone628)
+            val validOtp = pendingOtp?.otpCode.orEmpty()
+            assertEquals(6, validOtp.length)
+
+            // Wrong OTP must fail cleanly
+            assertTrue(
+                repo.verifyPhoneChangeOtpAndApply(
+                    email = "transfer@gmail.com",
+                    newPhone = "08123999888",
+                    otpCode = "000000"
+                ).isFailure
+            )
+
+            // Valid Email OTP applies phone change and bumps auth epoch
+            val verifiedRes = repo.verifyPhoneChangeOtpAndApply(
+                email = "transfer@gmail.com",
+                newPhone = "08123999888",
+                otpCode = validOtp,
+                deviceLabel = "Bebas Device"
+            ).getOrThrow()
+            assertEquals("628123999888", verifiedRes.user.activeDevicePhone)
+            assertEquals("628123999888", verifiedRes.user.noTelepon)
+
+            // All prior multi-device sessions from old epoch are now immediately revoked
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(oldAuthA.user.id, "transfer@gmail.com", "628123000111", oldAuthA.token).isFailure
+            )
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(oldAuthB.user.id, "transfer@gmail.com", "628123000111", oldAuthB.token).isFailure
+            )
+
+            // Old phone is now UNBOUND and can be bound by another email
+            val newOwnerOfOldPhone = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "penerus@gmail.com",
+                username = "ktr2",
+                password = "pw2",
+                tokenKasir = "KASIR-200002",
+                devicePhone = "628123000111",
+                deviceLabel = "HP Bekas Kasir 1"
+            ).getOrThrow()
+            assertEquals("NEWLY_BOUND", newOwnerOfOldPhone.bindingStatus)
+
+            // Cashier can log in concurrently across multiple devices using the new OTP-verified phone
+            val newAuthA = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "transfer@gmail.com",
+                username = "ktr1",
+                password = "pw1",
+                tokenKasir = "KASIR-200001",
+                devicePhone = "628123999888",
+                deviceLabel = "HP Baru A"
+            ).getOrThrow()
+            val newAuthB = repo.authenticateCashierDeviceLocal(
+                cashierEmail = "transfer@gmail.com",
+                username = "ktr1",
+                password = "pw1",
+                tokenKasir = "KASIR-200001",
+                devicePhone = "628123999888",
+                deviceLabel = "Tablet Baru B"
+            ).getOrThrow()
+            assertEquals("BOUND_MATCHED", newAuthA.bindingStatus)
+            assertEquals("BOUND_MATCHED", newAuthB.bindingStatus)
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(newAuthA.user.id, "transfer@gmail.com", "628123999888", newAuthA.token).isSuccess
+            )
+            assertTrue(
+                repo.validateOperationalDeviceSessionLocal(newAuthB.user.id, "transfer@gmail.com", "628123999888", newAuthB.token).isSuccess
+            )
+
+            // Transfer request status marked APPROVED and OTP_PHONE_CHANGE logged
+            val requests = dao.getDeviceTransferRequestsOnce()
+            assertEquals("APPROVED", requests.firstOrNull()?.status)
+            assertTrue(dao.getDeviceAuditLogsOnce().any { it.eventType == "OTP_PHONE_CHANGE" })
+        } finally {
+            prefs.purgeAllAccountData()
+            db.close()
+        }
+    }
 }

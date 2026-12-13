@@ -1,7 +1,11 @@
 package com.example.data.remote
 
 import com.example.BuildConfig
+import com.example.domain.model.CashierDeviceRecord
 import com.example.domain.model.CoinServerConfig
+import com.example.domain.model.DeviceAuditLogRecord
+import com.example.domain.model.DeviceTransferRequestRecord
+import com.example.domain.model.EmailNormalizer
 import com.example.domain.model.PhoneNormalizer
 import com.example.domain.model.StoreSettings
 import com.example.domain.model.UserAccount
@@ -26,19 +30,31 @@ data class AuthApiResult(
     val coinPhone: String = "",
     val message: String = "",
     val requiresVerification: Boolean = false,
-    val isVerified: Boolean = true
+    val isVerified: Boolean = true,
+    val bindingStatus: String = "",
+    val deviceRecord: CashierDeviceRecord? = null
+)
+
+data class AdminDeviceOverviewResult(
+    val devices: List<CashierDeviceRecord> = emptyList(),
+    val transferRequests: List<DeviceTransferRequestRecord> = emptyList(),
+    val auditLogs: List<DeviceAuditLogRecord> = emptyList()
 )
 
 class PrivateApiException(
     val statusCode: Int,
     override val message: String,
-    val body: String = ""
+    val body: String = "",
+    val errorCode: String = ""
 ) : IOException(message)
 
 object PrivateApiClient {
 
     const val DEFAULT_API_BASE_URL = "https://mahika.mitraweb.it/kasirku"
     const val STORAGE_BUCKET_IMAGES = "kasir-images"
+
+    @Volatile
+    var deviceBindingHeadersProvider: (() -> Triple<String, String, String>)? = null
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val jpegMediaType = "image/jpeg".toMediaType()
@@ -186,6 +202,12 @@ object PrivateApiClient {
         return regex.find(clean)?.groupValues?.getOrNull(1).orEmpty()
     }
 
+    private fun parseErrorCodeFromBody(body: String): String {
+        val clean = body.trim()
+        if (!clean.startsWith("{")) return ""
+        return runCatching { JSONObject(clean).optString("code").trim() }.getOrDefault("")
+    }
+
     fun sanitizeClientKey(raw: String?): String {
         val trimmed = raw.orEmpty().trim()
         if (trimmed.equals("CONFIGURE_IN_SECRETS_PANEL", ignoreCase = true) ||
@@ -199,7 +221,10 @@ object PrivateApiClient {
     private fun buildRequestBuilder(
         url: String,
         authToken: String = "",
-        clientKey: String = ""
+        clientKey: String = "",
+        cashierEmail: String = "",
+        devicePhone: String = "",
+        deviceLabel: String = ""
     ): Request.Builder {
         val envKey = sanitizeClientKey(BuildConfig.API_CLIENT_KEY)
         val effectiveKey = sanitizeClientKey(clientKey).ifBlank { envKey }
@@ -213,6 +238,19 @@ object PrivateApiClient {
         }
         if (authToken.isNotBlank()) {
             builder.header("Authorization", "Bearer ${authToken.trim()}")
+        }
+        val fallbackCtx = deviceBindingHeadersProvider?.invoke()
+        val resolvedEmail = cashierEmail.trim().ifBlank { fallbackCtx?.first.orEmpty() }
+        val resolvedPhone = devicePhone.trim().ifBlank { fallbackCtx?.second.orEmpty() }
+        val resolvedLabel = deviceLabel.trim().ifBlank { fallbackCtx?.third.orEmpty() }
+        if (resolvedEmail.isNotBlank()) {
+            builder.header("X-Cashier-Email", EmailNormalizer.normalizeStrict(resolvedEmail).ifBlank { resolvedEmail })
+        }
+        if (resolvedPhone.isNotBlank()) {
+            builder.header("X-Device-Phone", PhoneNormalizer.normalize628(resolvedPhone).ifBlank { resolvedPhone })
+        }
+        if (resolvedLabel.isNotBlank()) {
+            builder.header("X-Device-Label", resolvedLabel)
         }
         return builder
     }
@@ -229,10 +267,12 @@ object PrivateApiClient {
                     )
                 }
                 val parsed = parseErrorMessageFromBody(raw)
+                val parsedCode = parseErrorCodeFromBody(raw)
                 throw PrivateApiException(
                     statusCode = resp.code,
                     message = parsed.ifBlank { "HTTP ${resp.code}: ${resp.message}" },
-                    body = raw
+                    body = raw,
+                    errorCode = parsedCode
                 )
             }
             if (looksLikeHtml(raw)) {
@@ -423,19 +463,286 @@ object PrivateApiClient {
         username: String,
         password: String,
         tokenKasir: String,
-        clientKey: String = ""
+        clientKey: String = "",
+        cashierEmail: String = "",
+        devicePhone: String = "",
+        deviceLabel: String = ""
     ): AuthApiResult {
         val cleanUrl = normalizeBaseUrl(baseUrl)
+        val normEmail = EmailNormalizer.normalizeStrict(cashierEmail)
+        val normPhone = PhoneNormalizer.normalize628(devicePhone)
         val payload = JSONObject().apply {
             put("username", username.trim())
             put("password", password)
             put("token_kasir", tokenKasir.trim())
+            if (normEmail.isNotBlank()) put("cashier_email", normEmail)
+            if (normPhone.isNotBlank()) put("device_phone", normPhone)
+            if (deviceLabel.isNotBlank()) put("device_label", deviceLabel.trim())
         }
-        val req = buildRequestBuilder("$cleanUrl/api/auth/kasir-login", clientKey = clientKey)
+        val endpoint = if (normEmail.isNotBlank() && normPhone.isNotBlank()) {
+            "$cleanUrl/api/auth/device-bind-login"
+        } else {
+            "$cleanUrl/api/auth/kasir-login"
+        }
+        val req = buildRequestBuilder(
+            url = endpoint,
+            clientKey = clientKey,
+            cashierEmail = normEmail,
+            devicePhone = normPhone,
+            deviceLabel = deviceLabel
+        ).post(payload.toString().toRequestBody(jsonMediaType)).build()
+        val raw = execute(req)
+        return parseAuthApiResult(
+            raw = raw,
+            fallbackEmail = normEmail.ifBlank { username.trim() },
+            fallbackPhone = normPhone
+        )
+    }
+
+    suspend fun logoutDeviceSession(
+        baseUrl: String,
+        authToken: String,
+        clientKey: String = ""
+    ) {
+        if (authToken.isBlank()) return
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val req = buildRequestBuilder("$cleanUrl/api/auth/device-logout", authToken = authToken, clientKey = clientKey)
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        runCatching { execute(req) }
+    }
+
+    suspend fun requestPhoneChangeOtp(
+        baseUrl: String,
+        email: String,
+        newPhone: String,
+        reason: String = "Ganti nomor HP akun",
+        deviceLabel: String = "Bebas Device",
+        authToken: String = "",
+        clientKey: String = ""
+    ): String {
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val normEmail = EmailNormalizer.normalizeStrict(email).ifBlank { email.trim().lowercase() }
+        val normPhone = PhoneNormalizer.normalize628(newPhone).ifBlank { newPhone.trim() }
+        val payload = JSONObject().apply {
+            put("email", normEmail)
+            put("new_phone", normPhone)
+            put("reason", reason.trim())
+            put("device_label", deviceLabel.trim().ifBlank { "Bebas Device" })
+        }
+        val req = buildRequestBuilder(
+            url = "$cleanUrl/api/auth/request-phone-change-otp",
+            authToken = authToken,
+            clientKey = clientKey
+        ).post(payload.toString().toRequestBody(jsonMediaType)).build()
+        val raw = execute(req)
+        return runCatching { JSONObject(raw).optString("message") }
+            .getOrDefault("")
+            .ifBlank { "Kode OTP 6 digit telah dikirim ke email $normEmail." }
+    }
+
+    suspend fun verifyPhoneChangeOtp(
+        baseUrl: String,
+        email: String,
+        newPhone: String,
+        otpCode: String,
+        deviceLabel: String = "Bebas Device",
+        authToken: String = "",
+        clientKey: String = ""
+    ): AuthApiResult {
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val normEmail = EmailNormalizer.normalizeStrict(email).ifBlank { email.trim().lowercase() }
+        val normPhone = PhoneNormalizer.normalize628(newPhone).ifBlank { newPhone.trim() }
+        val payload = JSONObject().apply {
+            put("email", normEmail)
+            put("new_phone", normPhone)
+            put("otp_code", otpCode.filter(Char::isDigit).take(6))
+            put("device_label", deviceLabel.trim().ifBlank { "Bebas Device" })
+        }
+        val req = buildRequestBuilder(
+            url = "$cleanUrl/api/auth/verify-phone-change-otp",
+            authToken = authToken,
+            clientKey = clientKey
+        ).post(payload.toString().toRequestBody(jsonMediaType)).build()
+        val raw = execute(req)
+        return parseAuthApiResult(raw, fallbackEmail = normEmail, fallbackPhone = normPhone)
+    }
+
+    suspend fun requestDeviceTransfer(
+        baseUrl: String,
+        cashierEmail: String,
+        requestedDevicePhone: String,
+        deviceLabel: String,
+        reason: String,
+        sendOtp: Boolean = true,
+        clientKey: String = ""
+    ): String {
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val payload = JSONObject().apply {
+            put("cashier_email", EmailNormalizer.normalizeStrict(cashierEmail).ifBlank { cashierEmail.trim() })
+            put("requested_device_phone", PhoneNormalizer.normalize628(requestedDevicePhone).ifBlank { requestedDevicePhone.trim() })
+            put("device_label", deviceLabel.trim())
+            put("reason", reason.trim())
+            put("send_otp", true)
+        }
+        val req = buildRequestBuilder("$cleanUrl/api/device/request-transfer", clientKey = clientKey)
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
         val raw = execute(req)
-        return parseAuthApiResult(raw, fallbackEmail = username.trim(), fallbackPhone = "")
+        return runCatching { JSONObject(raw).optString("message") }
+            .getOrDefault("")
+            .ifBlank { "Kode OTP ganti nomor HP berhasil dikirim ke email terdaftar." }
+    }
+
+    suspend fun verifyDeviceTransferOtp(
+        baseUrl: String,
+        cashierEmail: String,
+        newDevicePhone: String,
+        deviceLabel: String,
+        otpCode: String,
+        clientKey: String = ""
+    ): String {
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val payload = JSONObject().apply {
+            put("cashier_email", EmailNormalizer.normalizeStrict(cashierEmail).ifBlank { cashierEmail.trim() })
+            put("new_device_phone", PhoneNormalizer.normalize628(newDevicePhone).ifBlank { newDevicePhone.trim() })
+            put("device_label", deviceLabel.trim())
+            put("otp_code", otpCode.filter(Char::isDigit).take(6))
+        }
+        val req = buildRequestBuilder("$cleanUrl/api/device/verify-transfer-otp", clientKey = clientKey)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        val raw = execute(req)
+        return runCatching { JSONObject(raw).optString("message") }
+            .getOrDefault("")
+            .ifBlank { "Nomor HP berhasil diganti via OTP email." }
+    }
+
+    suspend fun fetchAdminDevicesAndLogs(
+        baseUrl: String,
+        authToken: String,
+        clientKey: String = ""
+    ): AdminDeviceOverviewResult {
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val req = buildRequestBuilder("$cleanUrl/api/admin/devices", authToken = authToken, clientKey = clientKey)
+            .get()
+            .build()
+        val raw = execute(req)
+        val root = JSONObject(raw)
+        val devicesArr = root.optJSONArray("devices") ?: JSONArray()
+        val reqArr = root.optJSONArray("transfer_requests") ?: JSONArray()
+        val logArr = root.optJSONArray("audit_logs") ?: JSONArray()
+
+        val devices = List(devicesArr.length()) { idx ->
+            val o = devicesArr.optJSONObject(idx) ?: return@List null
+            CashierDeviceRecord(
+                devicePhone = o.optString("device_phone"),
+                deviceLabel = o.optString("device_label"),
+                statusDevice = o.optString("status_device", "ACTIVE"),
+                boundEmail = o.optString("bound_email"),
+                boundAt = o.optLong("bound_at", 0L),
+                lastSeen = o.optLong("last_seen", 0L)
+            )
+        }.filterNotNull()
+
+        val transfers = List(reqArr.length()) { idx ->
+            val o = reqArr.optJSONObject(idx) ?: return@List null
+            DeviceTransferRequestRecord(
+                id = o.optString("id"),
+                cashierEmail = o.optString("cashier_email"),
+                oldDevicePhone = o.optString("old_device_phone"),
+                requestedDevicePhone = o.optString("requested_device_phone"),
+                deviceLabel = o.optString("device_label"),
+                reason = o.optString("reason"),
+                status = o.optString("status", "PENDING"),
+                reviewedBy = o.optString("reviewed_by"),
+                reviewedAt = o.optLong("reviewed_at", 0L),
+                createdAtMs = o.optLong("created_at_ms", 0L)
+            )
+        }.filterNotNull()
+
+        val logs = List(logArr.length()) { idx ->
+            val o = logArr.optJSONObject(idx) ?: return@List null
+            DeviceAuditLogRecord(
+                id = o.optString("id"),
+                eventType = o.optString("event_type"),
+                cashierEmail = o.optString("cashier_email"),
+                devicePhone = o.optString("device_phone"),
+                previousDevicePhone = o.optString("previous_device_phone"),
+                actor = o.optString("actor"),
+                status = o.optString("status", "INFO"),
+                detail = o.optString("detail"),
+                createdAtMs = o.optLong("created_at_ms", 0L)
+            )
+        }.filterNotNull()
+
+        return AdminDeviceOverviewResult(devices, transfers, logs)
+    }
+
+    suspend fun adminUnbindDevice(
+        baseUrl: String,
+        authToken: String,
+        cashierEmail: String,
+        devicePhone: String,
+        clientKey: String = ""
+    ): String {
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val payload = JSONObject().apply {
+            if (cashierEmail.isNotBlank()) put("cashier_email", EmailNormalizer.normalizeStrict(cashierEmail))
+            if (devicePhone.isNotBlank()) put("device_phone", PhoneNormalizer.normalize628(devicePhone))
+        }
+        val req = buildRequestBuilder("$cleanUrl/api/admin/devices/unbind", authToken = authToken, clientKey = clientKey)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        val raw = execute(req)
+        return runCatching { JSONObject(raw).optString("message") }.getOrDefault("Ikatan perangkat dilepas.")
+    }
+
+    suspend fun adminTransferDevice(
+        baseUrl: String,
+        authToken: String,
+        cashierEmail: String,
+        newDevicePhone: String,
+        newDeviceLabel: String,
+        otpCode: String = "",
+        clientKey: String = ""
+    ): String {
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val cleanOtp = otpCode.filter(Char::isDigit).take(6)
+        val payload = JSONObject().apply {
+            put("cashier_email", EmailNormalizer.normalizeStrict(cashierEmail))
+            put("new_device_phone", PhoneNormalizer.normalize628(newDevicePhone))
+            put("new_device_label", newDeviceLabel.trim())
+            if (cleanOtp.isNotBlank()) {
+                put("otp_code", cleanOtp)
+            }
+        }
+        val req = buildRequestBuilder("$cleanUrl/api/admin/devices/transfer", authToken = authToken, clientKey = clientKey)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        val raw = execute(req)
+        return runCatching { JSONObject(raw).optString("message") }.getOrDefault("Nomor HP kasir diperbarui.")
+    }
+
+    suspend fun adminBlockDeviceOrAccount(
+        baseUrl: String,
+        authToken: String,
+        cashierEmail: String,
+        devicePhone: String,
+        blocked: Boolean,
+        clientKey: String = ""
+    ): String {
+        val cleanUrl = normalizeBaseUrl(baseUrl)
+        val payload = JSONObject().apply {
+            if (cashierEmail.isNotBlank()) put("cashier_email", EmailNormalizer.normalizeStrict(cashierEmail))
+            if (devicePhone.isNotBlank()) put("device_phone", PhoneNormalizer.normalize628(devicePhone))
+            put("blocked", blocked)
+        }
+        val req = buildRequestBuilder("$cleanUrl/api/admin/devices/block", authToken = authToken, clientKey = clientKey)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        val raw = execute(req)
+        return runCatching { JSONObject(raw).optString("message") }.getOrDefault("Status blokir diperbarui.")
     }
 
     private fun parseAuthApiResult(
@@ -447,6 +754,7 @@ object PrivateApiClient {
         val dataObj = root.optJSONObject("data") ?: root
         val token = dataObj.optString("token")
             .ifBlank { root.optString("token") }
+            .ifBlank { dataObj.optString("session_token") }
             .ifBlank { dataObj.optString("access_token") }
         val userObj = dataObj.optJSONObject("user")
             ?: root.optJSONObject("user")
@@ -464,7 +772,10 @@ object PrivateApiClient {
             noTelepon = userObj.optString("no_telepon").ifBlank {
                 userObj.optString("phone").ifBlank { fallbackPhone }
             },
-            tokenKasir = userObj.optString("token_kasir")
+            tokenKasir = userObj.optString("token_kasir"),
+            statusAkun = userObj.optString("status_akun", "ACTIVE"),
+            activeDevicePhone = userObj.optString("active_device_phone"),
+            sessionToken = token
         )
         val storeObj = dataObj.optJSONObject("store_settings") ?: root.optJSONObject("store_settings")
         val store = storeObj?.let { s ->
@@ -489,12 +800,24 @@ object PrivateApiClient {
                 taxPercent = s.optDouble("tax_percent", 0.0)
             )
         }
+        val devObj = dataObj.optJSONObject("device") ?: root.optJSONObject("device")
+        val deviceRecord = devObj?.let { d ->
+            CashierDeviceRecord(
+                devicePhone = d.optString("device_phone", fallbackPhone),
+                deviceLabel = d.optString("device_label", "Perangkat Kasir"),
+                statusDevice = d.optString("status_device", "ACTIVE"),
+                boundEmail = d.optString("bound_email", user.email),
+                boundAt = d.optLong("bound_at", 0L),
+                lastSeen = d.optLong("last_seen", 0L)
+            )
+        }
         val coinPhone = dataObj.optString("coin_phone")
             .ifBlank { root.optString("coin_phone") }
             .ifBlank { PhoneNormalizer.normalize08OrNull(user.noTelepon).orEmpty() }
         val message = root.optString("message").ifBlank { dataObj.optString("message") }
         val requiresVerification = root.optBoolean("requires_verification", dataObj.optBoolean("requires_verification", false))
         val isVerified = root.optBoolean("is_verified", dataObj.optBoolean("is_verified", !requiresVerification))
+        val bindingStatus = dataObj.optString("binding_status").ifBlank { root.optString("binding_status") }
         return AuthApiResult(
             token = token,
             user = user,
@@ -502,7 +825,9 @@ object PrivateApiClient {
             coinPhone = coinPhone,
             message = message,
             requiresVerification = requiresVerification,
-            isVerified = isVerified
+            isVerified = isVerified,
+            bindingStatus = bindingStatus,
+            deviceRecord = deviceRecord
         )
     }
 

@@ -12,10 +12,26 @@ data class UserAccount(
     val email: String = "",
     val fotoUrl: String = "",
     val noTelepon: String = "",
-    val tokenKasir: String = ""
+    val tokenKasir: String = "",
+    val statusAkun: String = "ACTIVE", // "ACTIVE" | "SUSPENDED" | "BLOCKED"
+    val activeDevicePhone: String = "", // Canonical 628... bound 1:1
+    val sessionToken: String = ""
 ) {
     val isAdmin: Boolean get() = role.equals("Admin", ignoreCase = true) || role.equals("Owner", ignoreCase = true)
     val isOwner: Boolean get() = isAdmin
+    val isBlocked: Boolean get() = !statusAkun.equals("ACTIVE", ignoreCase = true)
+    val isBoundToDevice: Boolean get() = activeDevicePhone.isNotBlank()
+}
+
+object EmailNormalizer {
+    private val EMAIL_REGEX = Regex("^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$")
+
+    fun normalizeStrict(raw: String): String {
+        val cleaned = raw.trim().replace(Regex("\\s+"), "").lowercase()
+        return if (cleaned.isNotBlank() && EMAIL_REGEX.matches(cleaned)) cleaned else ""
+    }
+
+    fun isValidEmail(raw: String): Boolean = normalizeStrict(raw).isNotBlank()
 }
 
 object PhoneNormalizer {
@@ -798,4 +814,124 @@ data class ServerKeepAliveStatus(
     val lastSuccess: Boolean? = null,
     val lastMessage: String = ""
 )
+
+data class CashierDeviceRecord(
+    val devicePhone: String,
+    val deviceLabel: String = "",
+    val statusDevice: String = "ACTIVE", // "ACTIVE" | "BLOCKED" | "UNBOUND"
+    val boundEmail: String = "",
+    val boundAt: Long = 0L,
+    val lastSeen: Long = 0L
+) {
+    val isBlocked: Boolean get() = statusDevice.equals("BLOCKED", ignoreCase = true)
+    val isActiveBound: Boolean get() = statusDevice.equals("ACTIVE", ignoreCase = true) && boundEmail.isNotBlank()
+}
+
+data class DeviceTransferRequestRecord(
+    val id: String,
+    val cashierEmail: String,
+    val oldDevicePhone: String = "",
+    val requestedDevicePhone: String,
+    val deviceLabel: String = "",
+    val reason: String = "",
+    val status: String = "PENDING", // "PENDING" | "APPROVED" | "REJECTED"
+    val reviewedBy: String = "",
+    val reviewedAt: Long = 0L,
+    val createdAtMs: Long = 0L
+)
+
+data class DeviceAuditLogRecord(
+    val id: String,
+    val eventType: String,
+    val cashierEmail: String = "",
+    val devicePhone: String = "",
+    val previousDevicePhone: String = "",
+    val actor: String = "",
+    val status: String = "INFO", // "SUCCESS" | "DENIED" | "WARNING"
+    val detail: String = "",
+    val createdAtMs: Long = 0L
+)
+
+data class DeviceBindingUiStatus(
+    val state: String = "UNBOUND", // "UNBOUND" | "BOUND_ACTIVE" | "EMAIL_BOUND_OTHER_DEVICE" | "DEVICE_BOUND_OTHER_EMAIL" | "ACCOUNT_BLOCKED" | "DEVICE_BLOCKED" | "SESSION_REVOKED"
+    val cashierEmail: String = "",
+    val devicePhone: String = "",
+    val deviceLabel: String = "",
+    val message: String = "Aturan 1 Email = 1 No HP (Bebas Device). Login pertama mengikat email & nomor HP Anda secara 1:1.",
+    val boundAtMs: Long = 0L,
+    val canRequestTransfer: Boolean = false
+)
+
+data class FriendlyDeviceAuthError(
+    val code: String,
+    val title: String,
+    val message: String,
+    val showTransferAction: Boolean = false
+)
+
+object DeviceBindingErrorMapper {
+    fun map(code: String, rawMessage: String): FriendlyDeviceAuthError {
+        val normCode = code.trim().uppercase()
+        val msg = rawMessage.trim()
+        return when {
+            normCode == "EMAIL_BOUND_TO_OTHER_DEVICE" || "sudah terikat ke" in msg.lowercase() || "1 email hanya berlaku" in msg.lowercase() ->
+                FriendlyDeviceAuthError(
+                    code = "EMAIL_BOUND_TO_OTHER_DEVICE",
+                    title = "Email Sudah Terikat Nomor HP Lain",
+                    message = msg.ifBlank { "1 akun email hanya berlaku untuk 1 nomor HP terdaftar. Ganti nomor HP menggunakan kode OTP dari email jika nomor Anda berubah." },
+                    showTransferAction = true
+                )
+            normCode == "DEVICE_BOUND_TO_OTHER_EMAIL" || "dipakai dan terikat pada akun email lain" in msg.lowercase() ->
+                FriendlyDeviceAuthError(
+                    code = "DEVICE_BOUND_TO_OTHER_EMAIL",
+                    title = "Nomor HP Sudah Terpakai",
+                    message = msg.ifBlank { "Nomor HP ini sudah terikat dengan akun email lain. Gunakan nomor HP lain." },
+                    showTransferAction = false
+                )
+            normCode == "EMAIL_OTP_REQUIRED" || normCode == "OTP_REQUIRED" ->
+                FriendlyDeviceAuthError(
+                    code = "EMAIL_OTP_REQUIRED",
+                    title = "Verifikasi OTP Email Diperlukan",
+                    message = msg.ifBlank { "Mengganti nomor HP wajib memverifikasi kode OTP 6 digit dari email Anda." },
+                    showTransferAction = true
+                )
+            normCode == "ACCOUNT_BLOCKED" || "akun" in msg.lowercase() && "diblokir" in msg.lowercase() ->
+                FriendlyDeviceAuthError(
+                    code = "ACCOUNT_BLOCKED",
+                    title = "Akun Kasir Diblokir",
+                    message = msg.ifBlank { "Akun kasir Anda sedang diblokir oleh Admin. Hubungi Admin toko." },
+                    showTransferAction = false
+                )
+            normCode == "DEVICE_BLOCKED" || "perangkat" in msg.lowercase() && "diblokir" in msg.lowercase() ->
+                FriendlyDeviceAuthError(
+                    code = "DEVICE_BLOCKED",
+                    title = "Nomor HP Diblokir",
+                    message = msg.ifBlank { "Nomor HP ini diblokir oleh Admin. Hubungi Admin toko." },
+                    showTransferAction = false
+                )
+            normCode in setOf("SESSION_REVOKED", "SESSION_EXPIRED", "SESSION_INVALID", "DEVICE_UNBOUND") ->
+                FriendlyDeviceAuthError(
+                    code = normCode,
+                    title = "Sesi Berakhir / Dicabut",
+                    message = msg.ifBlank { "Sesi berakhir atau nomor HP telah diganti/dilepas. Silakan login kembali." },
+                    showTransferAction = true
+                )
+            normCode in setOf("DEVICE_MISMATCH", "DEVICE_BINDING_MISMATCH", "EMAIL_MISMATCH") ->
+                FriendlyDeviceAuthError(
+                    code = normCode,
+                    title = "Nomor HP Tidak Cocok",
+                    message = msg.ifBlank { "Nomor HP tidak cocok dengan ikatan email Anda. Gunakan Ganti No HP (OTP Email) jika nomor HP berubah." },
+                    showTransferAction = true
+                )
+            else ->
+                FriendlyDeviceAuthError(
+                    code = normCode.ifBlank { "AUTH_ERROR" },
+                    title = "Aktivasi / Login Ditolak",
+                    message = msg.ifBlank { "Gagal memverifikasi email dan nomor HP Anda." },
+                    showTransferAction = false
+                )
+        }
+    }
+}
+
 

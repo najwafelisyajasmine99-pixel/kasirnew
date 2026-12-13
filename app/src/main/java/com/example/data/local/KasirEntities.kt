@@ -22,6 +22,9 @@ import com.example.domain.model.StockOpnameRecord
 import com.example.domain.model.StoreSettings
 import com.example.domain.model.Supplier
 import com.example.domain.model.TransactionRecord
+import com.example.domain.model.CashierDeviceRecord
+import com.example.domain.model.DeviceAuditLogRecord
+import com.example.domain.model.DeviceTransferRequestRecord
 import com.example.domain.model.UserAccount
 
 @Entity(tableName = "users")
@@ -35,6 +38,9 @@ data class UserEntity(
     val fotoUrl: String,
     val noTelepon: String = "",
     val tokenKasir: String = "",
+    val statusAkun: String = "ACTIVE",
+    val activeDevicePhone: String = "",
+    val sessionToken: String = "",
     val pendingSync: Boolean = false
 ) {
     fun toDomain() = UserAccount(
@@ -46,7 +52,10 @@ data class UserEntity(
         email = email,
         fotoUrl = fotoUrl,
         noTelepon = noTelepon,
-        tokenKasir = tokenKasir
+        tokenKasir = tokenKasir,
+        statusAkun = statusAkun,
+        activeDevicePhone = activeDevicePhone,
+        sessionToken = sessionToken
     )
 
     companion object {
@@ -60,6 +69,9 @@ data class UserEntity(
             fotoUrl = u.fotoUrl,
             noTelepon = u.noTelepon,
             tokenKasir = u.tokenKasir,
+            statusAkun = u.statusAkun,
+            activeDevicePhone = u.activeDevicePhone,
+            sessionToken = u.sessionToken,
             pendingSync = pendingSync
         )
     }
@@ -863,4 +875,134 @@ data class CustomItemHistoryEntity(
         )
     }
 }
+
+@Entity(
+    tableName = "cashier_devices",
+    indices = [
+        Index(value = ["boundEmail"])
+    ]
+)
+data class CashierDeviceEntity(
+    @PrimaryKey val devicePhone: String,
+    val deviceLabel: String = "",
+    val statusDevice: String = "ACTIVE",
+    val boundEmail: String = "",
+    val boundAt: Long = 0L,
+    val lastSeen: Long = 0L
+) {
+    fun toDomain() = CashierDeviceRecord(
+        devicePhone = devicePhone,
+        deviceLabel = deviceLabel,
+        statusDevice = statusDevice,
+        boundEmail = boundEmail,
+        boundAt = boundAt,
+        lastSeen = lastSeen
+    )
+
+    companion object {
+        fun fromDomain(d: CashierDeviceRecord) = CashierDeviceEntity(
+            devicePhone = d.devicePhone,
+            deviceLabel = d.deviceLabel,
+            statusDevice = d.statusDevice,
+            boundEmail = d.boundEmail,
+            boundAt = d.boundAt,
+            lastSeen = d.lastSeen
+        )
+    }
+}
+
+@Entity(
+    tableName = "device_transfer_requests",
+    indices = [
+        Index(value = ["cashierEmail"]),
+        Index(value = ["status"])
+    ]
+)
+data class DeviceTransferRequestEntity(
+    @PrimaryKey val id: String,
+    val cashierEmail: String,
+    val oldDevicePhone: String = "",
+    val requestedDevicePhone: String,
+    val deviceLabel: String = "",
+    val reason: String = "",
+    val status: String = "PENDING",
+    val reviewedBy: String = "",
+    val reviewedAt: Long = 0L,
+    val createdAtMs: Long = 0L
+) {
+    fun toDomain() = DeviceTransferRequestRecord(
+        id = id,
+        cashierEmail = cashierEmail,
+        oldDevicePhone = oldDevicePhone,
+        requestedDevicePhone = requestedDevicePhone,
+        deviceLabel = deviceLabel,
+        reason = reason,
+        status = status,
+        reviewedBy = reviewedBy,
+        reviewedAt = reviewedAt,
+        createdAtMs = createdAtMs
+    )
+
+    companion object {
+        fun fromDomain(r: DeviceTransferRequestRecord) = DeviceTransferRequestEntity(
+            id = r.id,
+            cashierEmail = r.cashierEmail,
+            oldDevicePhone = r.oldDevicePhone,
+            requestedDevicePhone = r.requestedDevicePhone,
+            deviceLabel = r.deviceLabel,
+            reason = r.reason,
+            status = r.status,
+            reviewedBy = r.reviewedBy,
+            reviewedAt = r.reviewedAt,
+            createdAtMs = r.createdAtMs
+        )
+    }
+}
+
+@Entity(
+    tableName = "cashier_device_audit_logs",
+    indices = [
+        Index(value = ["cashierEmail"]),
+        Index(value = ["devicePhone"]),
+        Index(value = ["createdAtMs"])
+    ]
+)
+data class CashierDeviceAuditLogEntity(
+    @PrimaryKey val id: String,
+    val eventType: String,
+    val cashierEmail: String = "",
+    val devicePhone: String = "",
+    val previousDevicePhone: String = "",
+    val actor: String = "",
+    val status: String = "INFO",
+    val detail: String = "",
+    val createdAtMs: Long = 0L
+) {
+    fun toDomain() = DeviceAuditLogRecord(
+        id = id,
+        eventType = eventType,
+        cashierEmail = cashierEmail,
+        devicePhone = devicePhone,
+        previousDevicePhone = previousDevicePhone,
+        actor = actor,
+        status = status,
+        detail = detail,
+        createdAtMs = createdAtMs
+    )
+
+    companion object {
+        fun fromDomain(l: DeviceAuditLogRecord) = CashierDeviceAuditLogEntity(
+            id = l.id,
+            eventType = l.eventType,
+            cashierEmail = l.cashierEmail,
+            devicePhone = l.devicePhone,
+            previousDevicePhone = l.previousDevicePhone,
+            actor = l.actor,
+            status = l.status,
+            detail = l.detail,
+            createdAtMs = l.createdAtMs
+        )
+    }
+}
+
 

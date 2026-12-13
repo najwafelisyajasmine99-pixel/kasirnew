@@ -112,6 +112,7 @@ import com.example.domain.model.TransactionRecord
 import com.example.domain.model.UserAccount
 import com.example.ui.components.CashFlowBottomSheet
 import com.example.ui.components.CoinLetterBadge
+import com.example.ui.components.CoinPromoBannerSection
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DangerRedContainer
 import com.example.ui.theme.InfoTeal
@@ -314,14 +315,57 @@ fun DashboardScreen(
                         }
                     }
 
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = if (showSaldo) Formatters.rupiah(summary.totalSaldo) else "Rp •••••••",
-                        style = MaterialTheme.typography.displaySmall,
-                        fontWeight = FontWeight.Bold,
-                        color = PureWhite,
-                        modifier = Modifier.testTag("dashboard_total_saldo")
-                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val totalSaldoFormatted = Formatters.rupiah(summary.totalSaldo)
+                        Text(
+                            text = if (showSaldo) totalSaldoFormatted else "Rp •••••••",
+                            style = if (totalSaldoFormatted.length > 13) {
+                                MaterialTheme.typography.headlineMedium
+                            } else {
+                                MaterialTheme.typography.displaySmall
+                            },
+                            fontWeight = FontWeight.Bold,
+                            color = PureWhite,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                                .testTag("dashboard_total_saldo")
+                        )
+
+                        Surface(
+                            color = PureWhite.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PureWhite.copy(alpha = 0.22f)),
+                            modifier = Modifier.testTag("dashboard_saldo_hari_ini_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                Text(
+                                    text = "Saldo Hari Ini",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PureWhite.copy(alpha = 0.85f),
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = if (showSaldo) Formatters.rupiah(todaySummary.totalSaldo) else "Rp •••••••",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = PureWhite,
+                                    maxLines = 1,
+                                    modifier = Modifier.testTag("dashboard_saldo_hari_ini_value")
+                                )
+                            }
+                        }
+                    }
 
                     Spacer(Modifier.height(16.dp))
                     Row(
@@ -346,128 +390,6 @@ fun DashboardScreen(
                                 .weight(1f)
                                 .testTag("dashboard_nontunai_card")
                         )
-                    }
-                }
-            }
-        }
-
-        // Kartu Saldo Hari Ini (Akurat menghitung transaksi Lunas/Selesai & arus kas tanggal hari ini)
-        Card(
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = PureWhite),
-            border = BorderStroke(1.dp, SlateBorder),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("dashboard_saldo_hari_ini_card")
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Surface(
-                            color = PrimaryBlueContainer,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.AccountBalanceWallet,
-                                    contentDescription = null,
-                                    tint = PrimaryBlue,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                            }
-                        }
-                        Column {
-                            Text(
-                                text = "Saldo Hari Ini",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = SlateTextPrimary
-                            )
-                            Text(
-                                text = "Tanggal $todayDate",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SlateTextMuted
-                            )
-                        }
-                    }
-                    Text(
-                        text = if (showSaldo) Formatters.rupiah(todaySummary.totalSaldo) else "Rp •••••••",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = if (todaySummary.totalSaldo >= 0L) PrimaryBlue else DangerRed,
-                        modifier = Modifier.testTag("dashboard_saldo_hari_ini_value")
-                    )
-                }
-
-                HorizontalDivider(color = SlateBorder.copy(alpha = 0.6f))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        color = SlateBackground,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
-                            Text("Tunai", style = MaterialTheme.typography.labelSmall, color = SlateTextMuted)
-                            Text(
-                                text = if (showSaldo) Formatters.rupiah(todaySummary.saldoTunai) else "Rp •••",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = SlateTextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Surface(
-                        color = SlateBackground,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
-                            Text("Non-Tunai", style = MaterialTheme.typography.labelSmall, color = SlateTextMuted)
-                            Text(
-                                text = if (showSaldo) Formatters.rupiah(todaySummary.saldoNonTunai) else "Rp •••",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = SlateTextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Surface(
-                        color = SuccessGreenContainer.copy(alpha = 0.7f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(0.85f)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
-                            Text("Trx Lunas", style = MaterialTheme.typography.labelSmall, color = SuccessGreen)
-                            Text(
-                                text = "${todaySummary.totalTransaksiSelesai} trx",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = SuccessGreen,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
                     }
                 }
             }
@@ -508,6 +430,14 @@ fun DashboardScreen(
                 Text("Kas Keluar", maxLines = 1, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
             }
         }
+
+        CoinPromoBannerSection(
+            packages = coinState.packages,
+            onSelectPromo = { pkg ->
+                viewModel.selectPromoPackage(pkg.id)
+                onOpenPusatCoin()
+            }
+        )
 
         // Quick Access Header (Maksimal 4 menu terkonfigurasi)
         Row(

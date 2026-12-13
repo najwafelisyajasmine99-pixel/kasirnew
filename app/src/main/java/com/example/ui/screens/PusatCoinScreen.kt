@@ -96,7 +96,10 @@ import com.example.domain.model.CoinPaymentInfo
 import com.example.domain.model.CoinServerConfig
 import com.example.domain.model.OfflineCoinFailureRecord
 import com.example.domain.model.computeDynamicPackagePrice
+import com.example.domain.model.isPromoBannerEligible
 import com.example.ui.components.CoinLetterBadge
+import com.example.ui.components.CoinPromoBannerSection
+import com.example.ui.components.PromoPosterImage
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DangerRedContainer
 import com.example.ui.theme.PrimaryBlue
@@ -134,6 +137,9 @@ fun PusatCoinScreen(
     val paymentInfo = snapshot?.paymentInfo ?: CoinPaymentInfo()
     val activeOrder = coinState.activeOrder
 
+    val promoPackages = remember(coinState.packages) {
+        coinState.packages.filter { isPromoBannerEligible(it) }
+    }
     val topUpPackages = remember(coinState.packages) {
         coinState.packages.filter { it.packageType.equals("COIN", ignoreCase = true) }
     }
@@ -142,7 +148,7 @@ fun PusatCoinScreen(
     }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(promoHighlightPackageId, topUpPackages, unlimitedPackages) {
+    LaunchedEffect(promoHighlightPackageId, promoPackages, topUpPackages, unlimitedPackages) {
         val targetId = promoHighlightPackageId ?: return@LaunchedEffect
         var baseOffset = 1 // header card
         if (!coinState.lastError.isNullOrBlank()) baseOffset++
@@ -154,6 +160,7 @@ fun PusatCoinScreen(
             baseOffset++ // breakdown panel
         }
         if (activeOrder != null) baseOffset++
+        if (promoPackages.isNotEmpty()) baseOffset++
         baseOffset++ // packages header
         val topIdx = topUpPackages.indexOfFirst { it.id == targetId }
         if (topIdx >= 0) {
@@ -381,6 +388,17 @@ fun PusatCoinScreen(
                             .onFailure { viewModel.emitMessage("Gagal membuka WhatsApp: ${it.message}") }
                     },
                     onDismiss = { viewModel.clearActiveCoinOrder() }
+                )
+            }
+        }
+
+        if (promoPackages.isNotEmpty()) {
+            item {
+                CoinPromoBannerSection(
+                    packages = coinState.packages,
+                    onSelectPromo = { pkg ->
+                        viewModel.selectPromoPackage(pkg.id)
+                    }
                 )
             }
         }
@@ -1276,6 +1294,7 @@ private fun CoinPackageCard(
     onNegoWa: () -> Unit
 ) {
     val isNego = pkg.isNego
+    val isPromo = remember(pkg) { isPromoBannerEligible(pkg) }
     val dynPrice = remember(pkg) { computeDynamicPackagePrice(pkg) }
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -1320,6 +1339,16 @@ private fun CoinPackageCard(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                 )
                             }
+                        } else if (isPromo) {
+                            Surface(color = WarningAmber, shape = RoundedCornerShape(6.dp)) {
+                                Text(
+                                    text = "PROMO",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = PureWhite,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
                         }
                         if (isNego) {
                             Surface(color = DangerRed, shape = RoundedCornerShape(6.dp)) {
@@ -1333,7 +1362,7 @@ private fun CoinPackageCard(
                             }
                         }
                     }
-                    if (isHighlighted || isNego) {
+                    if (isHighlighted || isPromo || isNego) {
                         Spacer(Modifier.height(6.dp))
                     }
                     Row(
@@ -1415,6 +1444,24 @@ private fun CoinPackageCard(
                             )
                         }
                     }
+                }
+            }
+
+            if (isPromo) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = SlateBackground,
+                    border = BorderStroke(1.dp, SlateBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp)
+                ) {
+                    PromoPosterImage(
+                        posterUrl = pkg.promoPosterUrl,
+                        contentDescription = "Poster Promo ${pkg.name}",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
 

@@ -106,6 +106,15 @@ class SessionPreferences(private val context: Context) {
         val OFFLINE_COIN_FAILURES_JSON = stringPreferencesKey("offline_coin_failures_json")
         val COIN_DEVICE_ID = stringPreferencesKey("coin_device_id")
         val LAST_ACTIVITY_AT_MS = longPreferencesKey("last_activity_at_ms")
+        val DEVICE_BOUND_EMAIL = stringPreferencesKey("device_bound_email")
+        val DEVICE_BOUND_PHONE = stringPreferencesKey("device_bound_phone")
+        val DEVICE_BOUND_LABEL = stringPreferencesKey("device_bound_label")
+        val DEVICE_BIND_STATUS = stringPreferencesKey("device_bind_status")
+        val DEVICE_BOUND_AT_MS = longPreferencesKey("device_bound_at_ms")
+        val PENDING_PHONE_OTP_EMAIL = stringPreferencesKey("pending_phone_otp_email")
+        val PENDING_PHONE_OTP_TARGET = stringPreferencesKey("pending_phone_otp_target")
+        val PENDING_PHONE_OTP_CODE = stringPreferencesKey("pending_phone_otp_code")
+        val PENDING_PHONE_OTP_EXP_MS = longPreferencesKey("pending_phone_otp_exp_ms")
     }
 
     companion object {
@@ -397,6 +406,15 @@ class SessionPreferences(private val context: Context) {
             prefs.remove(Keys.LAST_CELEBRATED_COIN_ORDER)
             prefs.remove(Keys.OFFLINE_COIN_FAILURES_JSON)
             prefs.remove(Keys.LAST_ACTIVITY_AT_MS)
+            prefs.remove(Keys.DEVICE_BOUND_EMAIL)
+            prefs.remove(Keys.DEVICE_BOUND_PHONE)
+            prefs.remove(Keys.DEVICE_BOUND_LABEL)
+            prefs.remove(Keys.DEVICE_BIND_STATUS)
+            prefs.remove(Keys.DEVICE_BOUND_AT_MS)
+            prefs.remove(Keys.PENDING_PHONE_OTP_EMAIL)
+            prefs.remove(Keys.PENDING_PHONE_OTP_TARGET)
+            prefs.remove(Keys.PENDING_PHONE_OTP_CODE)
+            prefs.remove(Keys.PENDING_PHONE_OTP_EXP_MS)
         }
     }
 
@@ -1130,7 +1148,147 @@ class SessionPreferences(private val context: Context) {
             prefs[key] = timestampMs
         }
     }
+
+    val deviceBindingStatusFlow: Flow<com.example.domain.model.DeviceBindingUiStatus> = context.kasirDataStore.data.map { prefs ->
+        val email = prefs[Keys.DEVICE_BOUND_EMAIL] ?: ""
+        val phone = prefs[Keys.DEVICE_BOUND_PHONE] ?: ""
+        val label = prefs[Keys.DEVICE_BOUND_LABEL] ?: ""
+        val state = prefs[Keys.DEVICE_BIND_STATUS] ?: if (email.isNotBlank() && phone.isNotBlank()) "BOUND_ACTIVE" else "UNBOUND"
+        val boundAt = prefs[Keys.DEVICE_BOUND_AT_MS] ?: 0L
+        val msg = when (state) {
+            "BOUND_ACTIVE", "NEWLY_BOUND", "BOUND_MATCHED" ->
+                "1 Email = 1 No HP ($email <-> $phone) • Bebas login dari perangkat mana saja."
+            "ACCOUNT_BLOCKED" -> "Akun kasir sedang diblokir oleh Admin."
+            "DEVICE_BLOCKED" -> "Nomor HP ini diblokir oleh Admin."
+            "EMAIL_BOUND_OTHER_DEVICE" -> "Email ini sudah terikat ke nomor HP lain. Gunakan Ganti No HP (OTP Email) jika nomor HP Anda berubah."
+            "DEVICE_BOUND_OTHER_EMAIL" -> "Nomor HP ini sudah terikat dengan akun email lain."
+            "SESSION_REVOKED" -> "Sesi dicabut atau nomor HP baru saja diganti/dilepas. Silakan login kembali."
+            else -> "Aturan 1 Email = 1 No HP (Bebas Device). Login pertama mengikat email & nomor HP Anda secara otomatis."
+        }
+        com.example.domain.model.DeviceBindingUiStatus(
+            state = state,
+            cashierEmail = email,
+            devicePhone = phone,
+            deviceLabel = label,
+            message = msg,
+            boundAtMs = boundAt,
+            canRequestTransfer = state in setOf("BOUND_ACTIVE", "NEWLY_BOUND", "BOUND_MATCHED", "EMAIL_BOUND_OTHER_DEVICE", "SESSION_REVOKED")
+        )
+    }.distinctUntilChanged()
+
+    suspend fun saveDeviceBindingContext(
+        cashierEmail: String,
+        devicePhone628: String,
+        deviceLabel: String = "",
+        status: String = "BOUND_ACTIVE",
+        boundAtMs: Long = System.currentTimeMillis()
+    ) {
+        context.kasirDataStore.edit { prefs ->
+            prefs[Keys.DEVICE_BOUND_EMAIL] = com.example.domain.model.EmailNormalizer.normalizeStrict(cashierEmail)
+            prefs[Keys.DEVICE_BOUND_PHONE] = com.example.domain.model.PhoneNormalizer.normalize628(devicePhone628)
+            prefs[Keys.DEVICE_BOUND_LABEL] = deviceLabel.trim()
+            prefs[Keys.DEVICE_BIND_STATUS] = status
+            if (boundAtMs > 0L) prefs[Keys.DEVICE_BOUND_AT_MS] = boundAtMs
+        }
+    }
+
+    suspend fun getDeviceBindingHeaders(): Triple<String, String, String> {
+        val prefs = context.kasirDataStore.data.first()
+        return Triple(
+            prefs[Keys.DEVICE_BOUND_EMAIL] ?: "",
+            prefs[Keys.DEVICE_BOUND_PHONE] ?: "",
+            prefs[Keys.DEVICE_BOUND_LABEL] ?: ""
+        )
+    }
+
+    suspend fun clearDeviceBindingContext() {
+        context.kasirDataStore.edit { prefs ->
+            prefs.remove(Keys.DEVICE_BOUND_EMAIL)
+            prefs.remove(Keys.DEVICE_BOUND_PHONE)
+            prefs.remove(Keys.DEVICE_BOUND_LABEL)
+            prefs.remove(Keys.DEVICE_BIND_STATUS)
+            prefs.remove(Keys.DEVICE_BOUND_AT_MS)
+            prefs.remove(Keys.PENDING_PHONE_OTP_EMAIL)
+            prefs.remove(Keys.PENDING_PHONE_OTP_TARGET)
+            prefs.remove(Keys.PENDING_PHONE_OTP_CODE)
+            prefs.remove(Keys.PENDING_PHONE_OTP_EXP_MS)
+        }
+    }
+
+    suspend fun savePendingPhoneChangeOtp(
+        email: String,
+        newPhone628: String,
+        otpCode: String,
+        expiresAtMs: Long
+    ) {
+        context.kasirDataStore.edit { prefs ->
+            prefs[Keys.PENDING_PHONE_OTP_EMAIL] = com.example.domain.model.EmailNormalizer.normalizeStrict(email)
+            prefs[Keys.PENDING_PHONE_OTP_TARGET] = com.example.domain.model.PhoneNormalizer.normalize628(newPhone628)
+            prefs[Keys.PENDING_PHONE_OTP_CODE] = otpCode.filter(Char::isDigit).take(6)
+            prefs[Keys.PENDING_PHONE_OTP_EXP_MS] = expiresAtMs
+        }
+    }
+
+    suspend fun getPendingPhoneChangeOtp(): PendingPhoneChangeOtp? {
+        val prefs = context.kasirDataStore.data.first()
+        val email = prefs[Keys.PENDING_PHONE_OTP_EMAIL].orEmpty()
+        val target = prefs[Keys.PENDING_PHONE_OTP_TARGET].orEmpty()
+        val code = prefs[Keys.PENDING_PHONE_OTP_CODE].orEmpty()
+        val exp = prefs[Keys.PENDING_PHONE_OTP_EXP_MS] ?: 0L
+        if (email.isBlank() || target.isBlank() || code.isBlank() || exp <= 0L) return null
+        return PendingPhoneChangeOtp(
+            email = email,
+            targetPhone628 = target,
+            otpCode = code,
+            expiresAtMs = exp
+        )
+    }
+
+    suspend fun consumeValidPhoneChangeOtp(
+        email: String,
+        newPhone628: String,
+        otpCode: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Result<Unit> {
+        val normEmail = com.example.domain.model.EmailNormalizer.normalizeStrict(email)
+        val normPhone = com.example.domain.model.PhoneNormalizer.normalize628(newPhone628)
+        val cleanOtp = otpCode.filter(Char::isDigit).take(6)
+        if (cleanOtp.length != 6) {
+            return Result.failure(IllegalArgumentException("Kode OTP harus 6 digit angka."))
+        }
+        val stored = getPendingPhoneChangeOtp()
+            ?: return Result.failure(IllegalStateException("Kode OTP belum dikirim ke email atau sudah kedaluwarsa."))
+        if (stored.email != normEmail || stored.targetPhone628 != normPhone) {
+            return Result.failure(IllegalStateException("Data email atau nomor HP tujuan tidak cocok dengan permintaan OTP aktif."))
+        }
+        if (nowMs > stored.expiresAtMs) {
+            context.kasirDataStore.edit { prefs ->
+                prefs.remove(Keys.PENDING_PHONE_OTP_EMAIL)
+                prefs.remove(Keys.PENDING_PHONE_OTP_TARGET)
+                prefs.remove(Keys.PENDING_PHONE_OTP_CODE)
+                prefs.remove(Keys.PENDING_PHONE_OTP_EXP_MS)
+            }
+            return Result.failure(IllegalStateException("Kode OTP email sudah kedaluwarsa. Silakan minta OTP baru."))
+        }
+        if (stored.otpCode != cleanOtp) {
+            return Result.failure(IllegalArgumentException("Kode OTP email salah."))
+        }
+        context.kasirDataStore.edit { prefs ->
+            prefs.remove(Keys.PENDING_PHONE_OTP_EMAIL)
+            prefs.remove(Keys.PENDING_PHONE_OTP_TARGET)
+            prefs.remove(Keys.PENDING_PHONE_OTP_CODE)
+            prefs.remove(Keys.PENDING_PHONE_OTP_EXP_MS)
+        }
+        return Result.success(Unit)
+    }
 }
+
+data class PendingPhoneChangeOtp(
+    val email: String,
+    val targetPhone628: String,
+    val otpCode: String,
+    val expiresAtMs: Long
+)
 
 data class CoinTopupBaseline(
     val phone08: String = "",

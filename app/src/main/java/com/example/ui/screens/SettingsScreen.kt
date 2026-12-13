@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.model.CartItem
+import com.example.domain.model.PhoneNormalizer
 import com.example.domain.model.TransactionRecord
 import com.example.ui.components.ImageCropDialog
 import com.example.ui.components.ProductThumbnail
@@ -91,8 +92,11 @@ import com.example.ui.components.ReceiptPreviewDialog
 import com.example.ui.components.ResetSaldoDialog
 import com.example.ui.components.UserAvatar
 import com.example.ui.theme.DangerRed
+import com.example.ui.theme.DangerRedContainer
 import com.example.ui.theme.InfoTeal
 import com.example.ui.theme.InfoTealContainer
+import com.example.ui.theme.OnDangerRedContainer
+import com.example.ui.theme.OnSuccessGreenContainer
 import com.example.ui.theme.PrimaryBlue
 import com.example.ui.theme.PrimaryBlueContainer
 import com.example.ui.theme.PureWhite
@@ -102,6 +106,7 @@ import com.example.ui.theme.SlateTextMuted
 import com.example.ui.theme.SlateTextPrimary
 import com.example.ui.theme.SlateTextSecondary
 import com.example.ui.theme.SuccessGreen
+import com.example.ui.theme.SuccessGreenContainer
 import com.example.ui.viewmodel.KasirViewModel
 import com.example.util.EscPosPrinterManager
 import com.example.util.Formatters
@@ -114,6 +119,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val currentUser by viewModel.currentUser.collectAsStateWithLifecycle()
+    val users by viewModel.users.collectAsStateWithLifecycle()
     val apiBaseUrl by viewModel.apiBaseUrl.collectAsStateWithLifecycle()
     val apiClientKey by viewModel.apiClientKey.collectAsStateWithLifecycle()
     val keepAliveStatus by viewModel.keepAliveStatus.collectAsStateWithLifecycle()
@@ -125,6 +131,10 @@ fun SettingsScreen(
     var pendingCropUri by remember { mutableStateOf<Uri?>(null) }
     var pendingCropTarget by remember { mutableStateOf("") } // "owner" or "logo"
     val storeSettings by viewModel.storeSettings.collectAsStateWithLifecycle()
+    var pendingPhoneChangeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingPhoneOtpInput by remember { mutableStateOf("") }
+    var pendingPhoneOtpStatus by remember { mutableStateOf<String?>(null) }
+    var pendingPhoneOtpIsError by remember { mutableStateOf(false) }
 
     // Owner Profile State (default blank "" if never explicitly set)
     var ownerName by remember(currentUser, savedOwnerProfile) {
@@ -352,7 +362,7 @@ fun SettingsScreen(
                     label = { Text("Nomor Telepon / WhatsApp Toko *") },
                     supportingText = {
                         Text(
-                            "Tersinkronisasi otomatis dengan akun Owner & Pusat Coin (tidak boleh kosong).",
+                            "1 Email = 1 No HP • Bebas Device. Mengganti nomor HP wajib verifikasi kode OTP dari email Owner.",
                             color = SlateTextMuted
                         )
                     },
@@ -385,12 +395,44 @@ fun SettingsScreen(
                     }
                     Button(
                         onClick = {
-                            viewModel.saveStoreProfileSettings(
-                                namaWarung = namaWarung,
-                                alamat = alamat,
-                                noTelepon = noTelp,
-                                catatanStruk = catatanStruk
-                            )
+                            val ownerAcc = currentUser?.takeIf { it.isOwner }
+                                ?: users.firstOrNull { it.isOwner }
+                            val ownerEmail = ownerAcc?.email.orEmpty().trim()
+                            val existingBound628 = PhoneNormalizer.normalize628(ownerAcc?.activeDevicePhone.orEmpty())
+                                .ifBlank { PhoneNormalizer.normalize628(ownerAcc?.noTelepon.orEmpty()) }
+                                .ifBlank { PhoneNormalizer.normalize628(storeSettings.noTelepon) }
+                            val draftNorm628 = if (noTelp.isNotBlank()) PhoneNormalizer.normalize628(noTelp) else ""
+
+                            if (existingBound628.isNotBlank() && draftNorm628 != existingBound628) {
+                                if (draftNorm628.isBlank()) {
+                                    viewModel.emitMessage("Format nomor Telepon / WA toko tidak valid. Gunakan 08... atau 628... (10-14 digit).")
+                                } else if (ownerEmail.isBlank()) {
+                                    viewModel.emitMessage("Email Owner belum terdaftar untuk mengirim kode OTP ganti nomor HP.")
+                                } else {
+                                    viewModel.requestPhoneChangeOtp(
+                                        email = ownerEmail,
+                                        newPhone = draftNorm628,
+                                        reason = "Ganti nomor HP Owner dari Pengaturan Toko",
+                                        onOtpSent = { msg ->
+                                            pendingPhoneOtpInput = ""
+                                            pendingPhoneOtpIsError = false
+                                            pendingPhoneOtpStatus = msg
+                                            pendingPhoneChangeTarget = ownerEmail to draftNorm628
+                                        },
+                                        onError = { err ->
+                                            pendingPhoneOtpIsError = true
+                                            pendingPhoneOtpStatus = err
+                                        }
+                                    )
+                                }
+                            } else {
+                                viewModel.saveStoreProfileSettings(
+                                    namaWarung = namaWarung,
+                                    alamat = alamat,
+                                    noTelepon = noTelp,
+                                    catatanStruk = catatanStruk
+                                )
+                            }
                         },
                         modifier = Modifier.weight(1f).height(48.dp).testTag("settings_save_store"),
                         shape = RoundedCornerShape(12.dp)
@@ -968,6 +1010,103 @@ fun SettingsScreen(
             settings = currentDraftSettings,
             onDismiss = { showReceiptPreview = false },
             onPrintClick = { viewModel.testPrint(currentDraftSettings) }
+        )
+    }
+
+    pendingPhoneChangeTarget?.let { (ownerEmail, targetPhone628) ->
+        AlertDialog(
+            onDismissRequest = { pendingPhoneChangeTarget = null },
+            title = { Text("Verifikasi OTP Ganti Nomor HP") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Masukkan kode OTP 6 digit yang dikirim ke email $ownerEmail untuk mengganti nomor HP ke $targetPhone628.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateTextSecondary
+                    )
+                    if (!pendingPhoneOtpStatus.isNullOrBlank()) {
+                        Surface(
+                            color = if (pendingPhoneOtpIsError) DangerRedContainer else SuccessGreenContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = pendingPhoneOtpStatus.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (pendingPhoneOtpIsError) OnDangerRedContainer else OnSuccessGreenContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = pendingPhoneOtpInput,
+                        onValueChange = { raw -> pendingPhoneOtpInput = raw.filter(Char::isDigit).take(6) },
+                        label = { Text("Kode OTP Email (6 Digit) *") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth().testTag("settings_phone_otp_input")
+                    )
+                    TextButton(
+                        onClick = {
+                            viewModel.requestPhoneChangeOtp(
+                                email = ownerEmail,
+                                newPhone = targetPhone628,
+                                reason = "Kirim ulang OTP ganti nomor HP Owner",
+                                onOtpSent = { msg ->
+                                    pendingPhoneOtpIsError = false
+                                    pendingPhoneOtpStatus = msg
+                                },
+                                onError = { err ->
+                                    pendingPhoneOtpIsError = true
+                                    pendingPhoneOtpStatus = err
+                                }
+                            )
+                        },
+                        modifier = Modifier.height(48.dp).testTag("settings_phone_otp_resend_button")
+                    ) {
+                        Text("Kirim Ulang OTP")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.verifyPhoneChangeOtp(
+                            email = ownerEmail,
+                            newPhone = targetPhone628,
+                            otpCode = pendingPhoneOtpInput,
+                            onSuccess = {
+                                val normalized08 = PhoneNormalizer.normalize08OrNull(targetPhone628) ?: targetPhone628
+                                noTelp = normalized08
+                                pendingPhoneChangeTarget = null
+                                viewModel.saveStoreProfileSettings(
+                                    namaWarung = namaWarung,
+                                    alamat = alamat,
+                                    noTelepon = normalized08,
+                                    catatanStruk = catatanStruk
+                                )
+                            },
+                            onError = { err ->
+                                pendingPhoneOtpIsError = true
+                                pendingPhoneOtpStatus = err
+                            }
+                        )
+                    },
+                    enabled = pendingPhoneOtpInput.length == 6,
+                    modifier = Modifier.height(48.dp).testTag("settings_phone_otp_verify_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue)
+                ) {
+                    Text("Verifikasi & Simpan")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingPhoneChangeTarget = null },
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("Batal")
+                }
+            }
         )
     }
 }
